@@ -16,6 +16,12 @@ require_once __DIR__ . '/bootstrap.php';        // $conn, $isCli, timezones, JSO
 require_once __DIR__ . '/chart_generator.php';  // getCsvPath(), generateTradeChartGD(), news lookup
 require_once __DIR__ . '/pdf_broadcast.php';    // TradeReportPDF, generatePdfReport()
 
+// Read-only AJAX endpoints must not hold the PHP session lock, otherwise parallel requests queue up one behind the other.
+if (!$isCli && isset($_GET['ajax']) && $_GET['ajax'] == '1' && (isset($_GET['trade_id']) || isset($_GET['prefetch']) || isset($_GET['list_trades']))) {
+    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+}
+if (!$isCli && isset($_GET['get_chart_image']) && session_status() === PHP_SESSION_ACTIVE) session_write_close();
+
 // ==========================================
 // WIN/LOSS OUTCOME FILTER HELPERS (new)
 // ==========================================
@@ -26,8 +32,8 @@ require_once __DIR__ . '/pdf_broadcast.php';    // TradeReportPDF, generatePdfRe
  */
 function normalizeOutcomeFilter($raw): ?string {
     $val = strtolower(trim((string)$raw));
-    if ($val === 'win' || $val === 'loss') {
-        return $val;
+    if ($val === 'win' || $val === 'loss' || $val === 'direct' || $val === 'mtg1') {
+        return $val;        // 'direct' / 'mtg1' = wins split by trade_outcome_details.win_type
     }
     return null; // covers '', 'all', anything else
 }
@@ -42,10 +48,13 @@ function normalizeOutcomeFilter($raw): ?string {
 function filterTradeIdsByOutcome($conn, array $tradeIds, string $outcome): array {
     if (empty($tradeIds)) return [];
     $idsString = implode(',', array_map('intval', $tradeIds));
-    $safeOutcome = $conn->real_escape_string($outcome); // already whitelisted to win/loss, escaped defensively anyway
+    $safeOutcome = $conn->real_escape_string($outcome); // already whitelisted, escaped defensively anyway
+    $cond = "LOWER(trade_result) = '$safeOutcome'";
+    if ($outcome === 'direct') $cond = "LOWER(trade_result) = 'win' AND win_type = 'Direct'";
+    elseif ($outcome === 'mtg1') $cond = "LOWER(trade_result) = 'win' AND win_type = 'MTG1'";
 
     $query = "SELECT raw_trade_id FROM trade_outcome_details
-              WHERE raw_trade_id IN ($idsString) AND LOWER(trade_result) = '$safeOutcome'";
+              WHERE raw_trade_id IN ($idsString) AND $cond";
     $res = $conn->query($query);
 
     $filtered = [];
@@ -60,7 +69,7 @@ function filterTradeIdsByOutcome($conn, array $tradeIds, string $outcome): array
 // ==========================================
 // CLI CRON BROADCAST RUNNER (FULLY AUTONOMOUS)
 // ==========================================
-if ($isCli && isset($_GET['run_broadcast']) && $_GET['run_broadcast'] == '1') {
+if (isset($_GET['run_broadcast']) && $_GET['run_broadcast'] == '1') {
     echo "[" . date('Y-m-d H:i:s') . "] Starting autonomous CLI broadcast...\n";
 
     // Verify GD Library presence to prevent fatal crash
@@ -143,15 +152,15 @@ if (isset($_GET['ajax']) && $_GET['ajax'] == '1' && isset($_GET['list_trades']))
 
     $outcome = normalizeOutcomeFilter($_GET['outcome'] ?? '');
     if ($outcome === null) {
-        echo json_encode(['error' => "Missing or invalid 'outcome' parameter. Use 'win' or 'loss'."]);
+        echo json_encode(['error' => "Missing or invalid 'outcome' parameter. Use 'win', 'loss', 'direct' or 'mtg1'."]);
         exit;
     }
 
     $query = "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.price_target,
-                     o.trade_result, o.win_loss_time, o.win_loss_price
+                     o.trade_result, o.win_type, o.signal_evaluation, o.win_loss_price
               FROM trade_outcome_details o
               INNER JOIN prediction_trade_data p ON p.raw_trade_id = o.raw_trade_id
-              WHERE LOWER(o.trade_result) = '" . $conn->real_escape_string($outcome) . "'
+              WHERE " . ($outcome === 'direct' ? "o.trade_result = 'win' AND o.win_type = 'Direct'" : ($outcome === 'mtg1' ? "o.trade_result = 'win' AND o.win_type = 'MTG1'" : "LOWER(o.trade_result) = '" . $conn->real_escape_string($outcome) . "'")) . "
               ORDER BY o.raw_trade_id DESC";
     $res = $conn->query($query);
 
@@ -164,13 +173,31 @@ if (isset($_GET['ajax']) && $_GET['ajax'] == '1' && isset($_GET['list_trades']))
                 'direction'     => $row['trade_direction'],
                 'targetPrice'   => (float)$row['price_target'],
                 'tradeResult'   => $row['trade_result'],
-                'winLossTime'   => $row['win_loss_time'],
+                'winType'       => $row['win_type'],
+                'winLossTime'   => $row['signal_evaluation'],
                 'winLossPrice'  => $row['win_loss_price'] !== null ? (float)$row['win_loss_price'] : null,
             ];
         }
     }
 
     echo json_encode(['success' => true, 'outcome' => $outcome, 'count' => count($trades), 'trades' => $trades]);
+    exit;
+}
+
+// ==========================================
+// PREFETCH CANDLE DATA (AJAX POST trade_ids=1,2,3...)
+// Downloads - in parallel - every GitHub day file the given trades need and that is not already on disk.
+// The sidebar calls this for the visible trades, so a chart opens instantly; the PDF button calls it first.
+// ==========================================
+if (isset($_GET['ajax']) && $_GET['ajax'] == '1' && isset($_GET['prefetch'])) {
+    header('Content-Type: application/json');
+    set_time_limit(120);
+    $ids = array_slice(array_values(array_filter(array_map('intval', explode(',', (string)($_POST['trade_ids'] ?? ''))))), 0, 300);
+    if (!$ids) { echo json_encode(['success' => true, 'days' => 0, 'fetched' => 0]); exit; }
+    $res = $conn->query("SELECT pair_name, signal_generation_ist FROM prediction_trade_data WHERE raw_trade_id IN (" . implode(',', $ids) . ")");
+    $rows = [];
+    if ($res) { while ($r = $res->fetch_assoc()) $rows[] = $r; }
+    echo json_encode(['success' => true] + plotPrefetchForTrades($rows));
     exit;
 }
 
@@ -200,8 +227,8 @@ if (isset($_GET['ajax']) && $_GET['ajax'] == '1' && isset($_GET['trade_id'])) {
     $tradeId = (int)$_GET['trade_id'];
 
     // Join outcome details to supply user with computed win/loss markers
-    $query = "SELECT p.*, o.trade_result, o.win_loss_time, o.win_loss_price,
-                     UNIX_TIMESTAMP(r.created_at) AS trigger_unixtime
+    $query = "SELECT p.*, o.trade_result, o.win_type, o.signal_evaluation, o.win_loss_price,
+                     (TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',r.signal_generation_ist)-19800) AS trigger_unixtime
               FROM prediction_trade_data p
               LEFT JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
               INNER JOIN raw_trade_data r ON p.raw_trade_id = r.id
@@ -222,22 +249,22 @@ if (isset($_GET['ajax']) && $_GET['ajax'] == '1' && isset($_GET['trade_id'])) {
     $filePath = $tempDir . '/trade_' . $tradeId . '.png';
     generateTradeChartGD($tradeId, $filePath);
 
-    $alertTimeUTC = $tradeRes['last_alert_time'] ?? '';
+    $alertTimeUTC = $tradeRes['signal_generation_ist'] ?? '';
     try {
-        $alertTimeIST = (new DateTime($alertTimeUTC, $utcTimezone))->setTimezone($istTimezone)->format('Y-m-d H:i:s');
+        $alertTimeIST = (new DateTime($alertTimeUTC, $istTimezone))->setTimezone($istTimezone)->format('Y-m-d H:i:s');
     } catch (Exception $e) {
         $alertTimeIST = 'N/A';
     }
 
     $winLossTimeIST = null;
     $winLossTimestampVal = null;
-    if (!empty($tradeRes['win_loss_time'])) {
+    if (!empty($tradeRes['signal_evaluation'])) {
         try {
-            $winLossDT = new DateTime($tradeRes['win_loss_time'], $istTimezone);
+            $winLossDT = new DateTime($tradeRes['signal_evaluation'], $istTimezone);
             $winLossTimeIST = $winLossDT->format('Y-m-d H:i:s');
             $winLossTimestampVal = $winLossDT->getTimestamp();
         } catch (Exception $e) {
-            $winLossTimeIST = $tradeRes['win_loss_time'];
+            $winLossTimeIST = $tradeRes['signal_evaluation'];
         }
     }
 
@@ -262,6 +289,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] == '1' && isset($_GET['trade_id'])) {
         'direction' => $tradeRes['trade_direction'],
         'alertTimeIST' => $alertTimeIST,
         'tradeResult' => $tradeRes['trade_result'] ?? 'pending',
+        'winType' => $tradeRes['win_type'] ?? null,
         'winLossTime' => $winLossTimeIST,
         'winLossPrice' => $tradeRes['win_loss_price'] !== null ? (float)$tradeRes['win_loss_price'] : null,
         'targetPrice' => (float)$tradeRes['price_target'],

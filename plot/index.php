@@ -37,36 +37,28 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && isset($_GET['trade_id'])) {
     $utcTZ = new DateTimeZone('UTC');
 
     $res = $conn->query(
-        "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.price_target, p.last_alert_time,
-                o.trade_result, o.win_loss_time, o.win_loss_price,
-                UNIX_TIMESTAMP(r.created_at) AS trigger_unixtime
+        "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.price_target, p.signal_generation_ist,
+                o.trade_result, o.signal_evaluation, o.win_loss_price,
+                (TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',p.signal_generation_ist)-19800) AS trigger_unixtime
          FROM   prediction_trade_data p
          LEFT  JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
-         INNER JOIN raw_trade_data r        ON p.raw_trade_id = r.id
          WHERE  p.raw_trade_id = $id LIMIT 1"
     );
     $row = ($res && $res->num_rows) ? $res->fetch_assoc() : null;
 
     if (!$row) { echo json_encode(['error' => "Trade #$id not found in database."]); exit; }
 
-    $aUTC = $row['last_alert_time'];
-    $aTs  = !empty($row['trigger_unixtime']) ? (int)$row['trigger_unixtime'] : (int)strtotime($aUTC);
-
-    try { $aIST = (new DateTime($aUTC, $utcTZ))->setTimezone($istTZ)->format('Y-m-d H:i:s'); }
-    catch (Exception $e) { $aIST = 'N/A'; }
+    // signal_generation_ist and signal_evaluation are both stored in IST
+    $aIST = $row['signal_generation_ist'];
+    try { $aTs = (new DateTime($aIST, $istTZ))->getTimestamp(); }
+    catch (Exception $e) { $aTs = !empty($row['trigger_unixtime']) ? (int)$row['trigger_unixtime'] : 0; $aIST = 'N/A'; }
 
     $wIST = null; $wTs = null;
-    if (!empty($row['win_loss_time'])) {
-        // Outcome timestamps in historical/manual rows may be IST or UTC.
-        // Choose the interpretation that cannot precede the alert.
-        $candidates = [];
-        try { $candidates[] = (new DateTime($row['win_loss_time'], $istTZ))->getTimestamp(); } catch (Exception $e) {}
-        try { $candidates[] = (new DateTime($row['win_loss_time'], $utcTZ))->getTimestamp(); } catch (Exception $e) {}
-        $valid = array_values(array_filter($candidates, static fn($ts) => $ts >= $aTs));
-        $wTs = $valid ? min($valid) : ($candidates[0] ?? null);
-        if ($wTs !== null) {
-            $wIST = (new DateTime('@' . $wTs))->setTimezone($istTZ)->format('Y-m-d H:i:s');
-        }
+    if (!empty($row['signal_evaluation'])) {
+        try {
+            $wTs  = (new DateTime($row['signal_evaluation'], $istTZ))->getTimestamp();
+            $wIST = $row['signal_evaluation'];
+        } catch (Exception $e) { $wTs = null; }
     }
 
     echo json_encode([

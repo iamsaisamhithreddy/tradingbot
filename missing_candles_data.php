@@ -17,6 +17,10 @@ const TS_MAX = 1893456000; // 2030-01-01
 // --------------------------------------------------------------------------
 // Dataset source layout (all paths relative to __DIR__):
 //
+//  SOURCE D  dataset/BEFORE-JUN-2025/{PAIR}/FX_{PAIR}-{YYYY-MM-DD}.csv
+//            Per-day files, flat in pair folder, covers everything before Jun 2025
+//            (may also be sorted into year subfolders — both layouts handled)
+//
 //  SOURCE A  dataset/JUN-2025 TO FEB-2026/FX_{PAIR}.csv
 //            Single file, covers Jun 23 2025 – Feb 27 2026
 //
@@ -30,15 +34,33 @@ const TS_MAX = 1893456000; // 2030-01-01
 // memory and analyses the combined timeline.
 // --------------------------------------------------------------------------
 
-/**
- * Return every local CSV path that exists for $pair, across all three sources.
- * No HTTP fetching — files must already be on disk.
- */
 function getAllCsvPaths(string $pair): array
 {
     $p    = strtoupper(str_replace(['/', '_', ' '], '', $pair));
     $root = __DIR__;
     $found = [];
+
+    // SOURCE D — per-day files BEFORE Jun 2025
+    //   Flat layout:  dataset/BEFORE-JUN-2025/{PAIR}/FX_{PAIR}-YYYY-MM-DD.csv
+    //   Year layout:  dataset/BEFORE-JUN-2025/{PAIR}/{YEAR}/FX_{PAIR}-YYYY-MM-DD.csv
+    $dirD = "{$root}/dataset/BEFORE-JUN-2025/{$p}";
+    if (is_dir($dirD)) {
+        // Flat files directly in pair folder
+        $flatFiles = glob("{$dirD}/FX_{$p}-*.csv");
+        if ($flatFiles) {
+            foreach ($flatFiles as $f) $found[] = $f;
+        }
+        // Year subfolders (if already sorted by the organise script)
+        $yearDirs = glob("{$dirD}/*", GLOB_ONLYDIR);
+        if ($yearDirs) {
+            foreach ($yearDirs as $yearDir) {
+                $yearFiles = glob("{$yearDir}/FX_{$p}-*.csv");
+                if ($yearFiles) {
+                    foreach ($yearFiles as $f) $found[] = $f;
+                }
+            }
+        }
+    }
 
     // SOURCE A — single merged file for Jun 2025 – Feb 2026
     $pathA = "{$root}/dataset/JUN-2025 TO FEB-2026/FX_{$p}.csv";
@@ -49,26 +71,25 @@ function getAllCsvPaths(string $pair): array
     if (is_file($pathB)) $found[] = $pathB;
 
     // SOURCE C — per-day files for Sep 11 2026 onwards
-    //   directory: dataset/dataset/{PAIR}/
-    //   files:     FX_{PAIR}-YYYY-MM-DD.csv
     $dirC = "{$root}/dataset/dataset/{$p}";
     if (is_dir($dirC)) {
-        $pattern = "{$dirC}/FX_{$p}-*.csv";
+        $pattern  = "{$dirC}/FX_{$p}-*.csv";
         $dayFiles = glob($pattern);
         if ($dayFiles) {
-            // Only include files from 2026-09-11 onwards (filename date >= threshold)
             $threshold = '2026-09-11';
             foreach ($dayFiles as $f) {
-                // Extract date from filename: FX_AUDCAD-2026-09-11.csv → 2026-09-11
                 if (preg_match('/FX_' . $p . '-(\d{4}-\d{2}-\d{2})\.csv$/i', basename($f), $m)) {
                     if ($m[1] >= $threshold) {
                         $found[] = $f;
                     }
                 }
             }
-            sort($found); // chronological
         }
     }
+
+    // Deduplicate and sort all found paths
+    $found = array_values(array_unique($found));
+    sort($found);
 
     return $found;
 }
@@ -128,7 +149,7 @@ function isWeekendGap(int $fromTs, int $toTs): bool
 }
 
 // --------------------------------------------------------------------------
-// Core analyser — reads ALL files for a pair and merges into one timeline
+// Core analyser
 // --------------------------------------------------------------------------
 
 function analyseFiles(string $pair, array $paths): array
@@ -136,11 +157,13 @@ function analyseFiles(string $pair, array $paths): array
     $result = [
         'pair'         => $pair,
         'paths'        => $paths,
-        'sources'      => [],          // per-source row counts
+        'sources'      => [],
         'total_rows'   => 0,
         'corrupt_rows' => 0,
         'timeframe'    => 0,
         'date_range'   => '',
+        'first_candle' => '',   // NEW — earliest timestamp across all sources
+        'last_candle'  => '',   // NEW — latest timestamp across all sources
         'missing_days' => [],
         'gap_summary'  => [],
         'largest_gap'  => null,
@@ -179,11 +202,10 @@ function analyseFiles(string $pair, array $paths): array
             $ts = normaliseTs(trim($row[$tIdx]));
             if ($ts === null) { $corrupt++; continue; }
             if (isWeekend($ts)) continue;
-            // Skip March and April entirely (no data for those months)
             $month = (int)date('n', $ts);
             if ($month === 3 || $month === 4) continue;
             $date = date('Y-m-d', $ts);
-            $byDate[$date][$ts] = true; // deduplicate by exact timestamp
+            $byDate[$date][$ts] = true;
             $allTs[$ts] = true;
             $fileRows++;
         }
@@ -204,7 +226,11 @@ function analyseFiles(string $pair, array $paths): array
     $result['total_rows'] = count($allTs);
     $result['date_range'] = date('Y-m-d', $allTs[0]) . ' to ' . date('Y-m-d', end($allTs));
 
-    // Detect timeframe from merged data
+    // ── NEW: first & last candle with date + time ──
+    $result['first_candle'] = date('Y-m-d H:i', $allTs[0]);
+    $result['last_candle']  = date('Y-m-d H:i', end($allTs));
+
+    // Detect timeframe
     $tf = detectTimeframe($allTs);
     $result['timeframe'] = $tf;
 
@@ -220,7 +246,6 @@ function analyseFiles(string $pair, array $paths): array
     $missingDays = [];
     for ($d = $firstDay; $d <= $lastDay; $d += 86400) {
         if (isWeekend($d)) continue;
-        // March and April are intentionally excluded — skip them
         if (in_array((int)date('n', $d), [3, 4], true)) continue;
         $dateStr = date('Y-m-d', $d);
         if (!isset($byDate[$dateStr])) $missingDays[] = $dateStr;
@@ -237,13 +262,12 @@ function analyseFiles(string $pair, array $paths): array
 
         for ($i = 1; $i < count($timestamps); $i++) {
             $diffMins = ($timestamps[$i] - $timestamps[$i - 1]) / 60;
-            if ($diffMins <= $tf) continue; // normal consecutive candle
+            if ($diffMins <= $tf) continue;
 
             $missing = (int)$diffMins - $tf;
 
             if (isWeekendGap($timestamps[$i - 1], $timestamps[$i])) continue;
 
-            // Skip broker downtime window (20:00–22:30 UTC) for gaps <= 3 hours
             $hour = (int)date('H', $timestamps[$i - 1]);
             if ($missing <= 180 && ($hour >= 20 || $hour < 1)) continue;
 
@@ -282,10 +306,12 @@ foreach ($pairs as $pair) {
     $paths = getAllCsvPaths($pair);
     if (!$paths) {
         $results[$pair] = [
-            'pair'    => $pair,
-            'paths'   => [],
-            'sources' => [],
-            'error'   => 'No CSV files found on disk for this pair',
+            'pair'         => $pair,
+            'paths'        => [],
+            'sources'      => [],
+            'first_candle' => '',
+            'last_candle'  => '',
+            'error'        => 'No CSV files found on disk for this pair',
         ];
         continue;
     }
@@ -328,6 +354,7 @@ foreach ($pairs as $pair) {
     .stat-val.green{color:var(--green);}
     .stat-val.yellow{color:var(--yellow);}
     .stat-val.blue{color:#2563eb;}
+    .stat-val.emerald{color:#059669;}
     .file-path{font-size:11px;color:var(--muted);margin-bottom:10px;word-break:break-all;}
     .section-title{font-weight:600;margin:12px 0 6px;font-size:13px;}
     .missing-days{display:flex;flex-wrap:wrap;gap:6px;}
@@ -347,13 +374,23 @@ foreach ($pairs as $pair) {
     .sources-list{font-size:11px;color:var(--muted);margin-bottom:8px;}
     .sources-list span{display:inline-block;background:#f3f4f6;border:1px solid var(--border);
                        border-radius:4px;padding:1px 7px;margin:2px 4px 2px 0;font-family:monospace;}
+    .candle-range{display:flex;align-items:center;gap:8px;
+                  background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;
+                  padding:8px 14px;margin-bottom:12px;font-size:13px;flex-wrap:wrap;}
+    .candle-range .cr-label{color:var(--muted);font-size:11px;font-weight:600;
+                             text-transform:uppercase;letter-spacing:.05em;}
+    .candle-range .cr-val{font-family:monospace;font-weight:700;font-size:14px;}
+    .cr-first{color:#2563eb;}
+    .cr-last{color:#059669;}
+    .cr-sep{color:var(--muted);margin:0 4px;}
 </style>
 </head>
 <body>
 <h1>Missing Candles Report</h1>
 <p class="sub">
-    Merges 3 dataset sources per pair and analyses the combined timeline.<br>
-    <strong>Source A:</strong> <code>dataset/JUN-2025 TO FEB-2026/FX_PAIR.csv</code> &nbsp;|&nbsp;
+    Merges 4 dataset sources per pair and analyses the combined timeline.<br>
+    <strong>Source D:</strong> <code>dataset/BEFORE-JUN-2025/PAIR/FX_PAIR-DATE.csv</code> (before Jun 2025) &nbsp;|&nbsp;
+    <strong>Source A:</strong> <code>dataset/JUN-2025 TO FEB-2026/FX_PAIR.csv</code> (Jun 2025–Feb 2026) &nbsp;|&nbsp;
     <strong>Source B:</strong> <code>dataset/dataset/FX_PAIR.csv</code> (Apr–Sep 10 2026) &nbsp;|&nbsp;
     <strong>Source C:</strong> <code>dataset/dataset/PAIR/FX_PAIR-DATE.csv</code> (Sep 11 2026+)<br>
     Weekend gaps, broker downtime (20:00–22:30 UTC), and <strong>March &amp; April</strong> (no data) are excluded. Duplicate timestamps are deduplicated.
@@ -379,10 +416,18 @@ foreach ($pairs as $pair) {
     <div class="scroll-table">
     <table>
         <thead><tr>
-            <th>Pair</th><th>Sources Found</th><th>TF</th><th>Date Range</th>
-            <th>Valid Rows</th><th>Corrupt</th>
-            <th>Missing Days</th><th>Days w/ Gaps</th>
-            <th>Missing Mins</th><th>Largest Gap</th><th>Status</th>
+            <th>Pair</th>
+            <th>Sources Found</th>
+            <th>TF</th>
+            <th>First Candle</th>
+            <th>Last Candle</th>
+            <th>Valid Rows</th>
+            <th>Corrupt</th>
+            <th>Missing Days</th>
+            <th>Days w/ Gaps</th>
+            <th>Missing Mins</th>
+            <th>Largest Gap</th>
+            <th>Status</th>
         </tr></thead>
         <tbody>
         <?php foreach ($results as $pair => $r): ?>
@@ -402,7 +447,12 @@ foreach ($pairs as $pair) {
             <td><strong><?= $pair ?></strong></td>
             <td><span class="badge purple"><?= $srcCount ?> file<?= $srcCount !== 1 ? 's' : '' ?></span></td>
             <td><?php if ($tf): ?><span class="badge info">M<?= $tf ?></span><?php else: ?>—<?php endif; ?></td>
-            <td style="font-size:12px;"><?= htmlspecialchars($r['date_range'] ?? '—') ?></td>
+            <td style="font-size:12px;font-family:monospace;color:#2563eb;white-space:nowrap;">
+                <?= htmlspecialchars($r['first_candle'] ?? '—') ?>
+            </td>
+            <td style="font-size:12px;font-family:monospace;color:#059669;white-space:nowrap;">
+                <?= htmlspecialchars($r['last_candle'] ?? '—') ?>
+            </td>
             <td class="num"><?= number_format($r['total_rows'] ?? 0) ?></td>
             <td class="num" style="color:<?= $corrupt > 0 ? 'var(--red)' : 'var(--green)' ?>"><?= number_format($corrupt) ?></td>
             <td class="num" style="color:<?= $missingDays > 0 ? 'var(--red)' : 'var(--green)' ?>"><?= $missingDays ?></td>
@@ -464,6 +514,21 @@ foreach ($pairs as $pair) {
     </div>
     <?php endif; ?>
 
+    <!-- ── First / Last Candle banner ── -->
+    <?php if ($r['first_candle'] && $r['last_candle']): ?>
+    <div class="candle-range">
+        <div>
+            <div class="cr-label">&#128200; First Candle</div>
+            <div class="cr-val cr-first"><?= htmlspecialchars($r['first_candle']) ?></div>
+        </div>
+        <div class="cr-sep">&#8594;</div>
+        <div>
+            <div class="cr-label">&#128201; Last Candle</div>
+            <div class="cr-val cr-last"><?= htmlspecialchars($r['last_candle']) ?></div>
+        </div>
+    </div>
+    <?php endif; ?>
+
     <div class="stat-row">
         <div class="stat">
             <div class="stat-label">Timeframe</div>
@@ -474,8 +539,16 @@ foreach ($pairs as $pair) {
             <div class="stat-val"><?= number_format($r['total_rows']) ?></div>
         </div>
         <div class="stat">
-            <div class="stat-label">Date Range</div>
-            <div class="stat-val" style="font-size:12px;line-height:1.3;"><?= htmlspecialchars($r['date_range']) ?></div>
+            <div class="stat-label">First Candle</div>
+            <div class="stat-val blue" style="font-size:13px;line-height:1.3;">
+                <?= htmlspecialchars($r['first_candle'] ?? '—') ?>
+            </div>
+        </div>
+        <div class="stat">
+            <div class="stat-label">Last Candle</div>
+            <div class="stat-val emerald" style="font-size:13px;line-height:1.3;">
+                <?= htmlspecialchars($r['last_candle'] ?? '—') ?>
+            </div>
         </div>
         <div class="stat">
             <div class="stat-label">Corrupt Rows</div>

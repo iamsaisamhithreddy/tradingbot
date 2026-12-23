@@ -17,3 +17,22 @@ uploads/
 # OS files
 .DS_Store
 Thumbs.db
+
+db.php
+config.php
+.env
+*.log
+*.sql
+
+windows-app/notify_data/
+windows-app/dist/
+node_modules/
+
+error_log
+
+temp_backups/
+*.tar.gz
+/outcomes_db.json
+notify_data/*.json
+windows-app/fflc_state/*.json
+upgrade_v2/*.json

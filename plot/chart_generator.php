@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/chart_style.php';           // one chart style for PNG + PDF
 /**
  * chart_generator.php
  * ---------------------------------------------------
@@ -70,13 +71,143 @@ function pickHighestImpactEvent(array $events) {
 }
 
 // ==========================================
-// ROUTING LOGIC FOR DATASET DIRECTORIES
+// GITHUB DAY-FILE FETCH (fallback when the local dataset folders do not have the day)
+// One file = one pair on one IST trading day. Files are cached in plot/csv_cache/ so a day is downloaded once.
+// plotFetchGithubDays() downloads many days at the same time (curl_multi) - this is what makes PDFs fast.
 // ==========================================
+function plotGithubSettings(): array
+{
+    static $s = null;
+    if ($s !== null) return $s;
+    $s = ['owner' => 'iamsaisamhithreddy', 'prefix' => 'Historical-Dataset-', 'branch' => 'main'];
+    $cfg = __DIR__ . '/../upgrade_v2/config.php';                    // same repo settings as the backfill
+    if (is_file($cfg)) {
+        $txt = (string)@file_get_contents($cfg);
+        foreach (['owner' => 'github_owner', 'prefix' => 'repo_prefix', 'branch' => 'branch'] as $k => $key) {
+            if (preg_match("/'" . $key . "'\\s*=>\\s*'([^']+)'/", $txt, $m)) $s[$k] = $m[1];
+        }
+    }
+    return $s;
+}
+
+function plotCacheDir(): string
+{
+    $d = __DIR__ . '/csv_cache';
+    if (!is_dir($d)) @mkdir($d, 0755, true);
+    return $d;
+}
+
+function plotCachedPath(string $pair, string $date): string
+{
+    if (!preg_match('/^[A-Z]{3,10}$/', $pair) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) return '';
+    $p = plotCacheDir() . "/FX_{$pair}-{$date}.csv";
+    return (is_file($p) && filesize($p) > 100) ? $p : '';
+}
+
+function plotGithubUrl(string $pair, string $date): string
+{
+    $s = plotGithubSettings();
+    return "https://raw.githubusercontent.com/{$s['owner']}/{$s['prefix']}" . substr($date, 0, 4) . "/{$s['branch']}/{$pair}/FX_{$pair}-{$date}.csv";
+}
+
+// one file, with a couple of retries (used only for the rare failures of the parallel download)
+function plotGithubFetchOne(string $pair, string $date, string $path): ?string
+{
+    foreach ([0, 1, 3] as $pause) {
+        if ($pause) sleep($pause);
+        $tmp = $path . '.part' . getmypid();
+        $fh = @fopen($tmp, 'wb'); if (!$fh) return null;
+        $ch = curl_init(plotGithubUrl($pair, $date));
+        curl_setopt_array($ch, [CURLOPT_FILE => $fh, CURLOPT_FOLLOWLOCATION => true, CURLOPT_CONNECTTIMEOUT => 8, CURLOPT_TIMEOUT => 30, CURLOPT_ENCODING => '']);
+        curl_exec($ch); $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE); curl_close($ch); fclose($fh);
+        if ($code === 200 && filesize($tmp) > 100) { @rename($tmp, $path); return $path; }
+        @unlink($tmp);
+        if ($code === 404) return null;                              // the day does not exist on GitHub
+    }
+    return null;
+}
+
+/**
+ * Downloads many (PAIR, 'YYYY-MM-DD' IST date) day files at the same time.
+ * Returns ['PAIR|DATE' => local path or null].
+ */
+function plotFetchGithubDays(array $items, int $parallel = 12): array
+{
+    $out = []; $todo = [];
+    foreach ($items as [$pair, $date]) {
+        $key = $pair . '|' . $date;
+        if (isset($out[$key]) || isset($todo[$key])) continue;
+        if (!preg_match('/^[A-Z]{3,10}$/', $pair) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) { $out[$key] = null; continue; }
+        $cached = plotCachedPath($pair, $date);
+        if ($cached !== '') { $out[$key] = $cached; continue; }
+        $todo[$key] = [$pair, $date, plotCacheDir() . "/FX_{$pair}-{$date}.csv", 0];
+    }
+    $keys = array_keys($todo);
+    for ($i = 0; $i < count($keys); $i += $parallel) {
+        $mh = curl_multi_init(); $hs = [];
+        foreach (array_slice($keys, $i, $parallel) as $key) {
+            [$pair, $date, $path] = $todo[$key];
+            $tmp = $path . '.part' . getmypid();
+            $fh = @fopen($tmp, 'wb'); if (!$fh) { $out[$key] = null; continue; }
+            $ch = curl_init(plotGithubUrl($pair, $date));
+            curl_setopt_array($ch, [CURLOPT_FILE => $fh, CURLOPT_FOLLOWLOCATION => true, CURLOPT_CONNECTTIMEOUT => 8, CURLOPT_TIMEOUT => 30, CURLOPT_ENCODING => '']);
+            curl_multi_add_handle($mh, $ch); $hs[$key] = [$ch, $fh, $tmp];
+        }
+        $running = 0;
+        do { curl_multi_exec($mh, $running); if ($running) curl_multi_select($mh, 1.0); } while ($running > 0);
+        foreach ($hs as $key => [$ch, $fh, $tmp]) {
+            $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            curl_multi_remove_handle($mh, $ch); curl_close($ch); fclose($fh);
+            $path = $todo[$key][2];
+            if ($code === 200 && filesize($tmp) > 100) { @rename($tmp, $path); $out[$key] = $path; }
+            else { @unlink($tmp); $out[$key] = null; $todo[$key][3] = $code; }
+        }
+        curl_multi_close($mh);
+    }
+    foreach ($todo as $key => $t) {                                  // slow retry for failures that were not a clean 404
+        if (($out[$key] ?? null) === null && $t[3] !== 404) $out[$key] = plotGithubFetchOne($t[0], $t[1], $t[2]);
+    }
+    if ($todo) plotPruneCache(3000);
+    return $out;
+}
+
+function plotGithubDayCsv(string $pair, string $date): string
+{
+    $r = plotFetchGithubDays([[$pair, $date]]);
+    return $r[$pair . '|' . $date] ?? '';
+}
+
+// keep the cache from growing forever: drop the oldest files beyond $maxFiles
+function plotPruneCache(int $maxFiles): void
+{
+    $files = glob(plotCacheDir() . '/FX_*.csv') ?: [];
+    if (count($files) <= $maxFiles) return;
+    usort($files, function ($a, $b) { return filemtime($a) <=> filemtime($b); });
+    foreach (array_slice($files, 0, count($files) - $maxFiles) as $f) @unlink($f);
+}
+
+// download (in parallel) every day file the given trades need and that is not already on disk. $rows need pair_name + signal_generation_ist
+function plotPrefetchForTrades(array $rows): array
+{
+    $items = [];
+    foreach ($rows as $r) {
+        $pair = strtoupper(str_replace(['/', '_', ' '], '', trim((string)($r['pair_name'] ?? ''))));
+        $at = (string)($r['signal_generation_ist'] ?? '');
+        if ($pair === '' || strlen($at) < 10) continue;
+        if (getCsvPath($pair, $at, false) !== '') continue;           // already available locally or in the cache
+        $items[] = [$pair, substr($at, 0, 10)];
+    }
+    if (!$items) return ['days' => 0, 'fetched' => 0];
+    $got = plotFetchGithubDays($items);
+    $ok = 0; foreach ($got as $p) if ($p) $ok++;
+    return ['days' => count($got), 'fetched' => $ok];
+}
+
 // ==========================================
 // ROUTING LOGIC FOR ALL DATASET DIRECTORIES
 // ==========================================
 
-function getCsvPath(string $pairName, string $alertTimeStr): string
+function getCsvPath(string $pairName, string $alertTimeStr, bool $allowRemote = true): string
 {
     global $istTimezone, $utcTimezone;
 
@@ -85,13 +216,13 @@ function getCsvPath(string $pairName, string $alertTimeStr): string
 
     /*
      * IMPORTANT:
-     * Database last_alert_time is stored as UTC datetime.
-     * Convert explicitly as UTC before getting Unix timestamp.
+     * Database signal_generation_ist is stored as an IST datetime (for every row).
+     * Convert explicitly as IST before getting the Unix timestamp.
      */
     $timestamp = 0;
 
     try {
-        $dt = new DateTime($alertTimeStr, $utcTimezone);
+        $dt = new DateTime($alertTimeStr, $istTimezone);
         $timestamp = $dt->getTimestamp();
     } catch (Exception $e) {
         $timestamp = strtotime($alertTimeStr);
@@ -138,8 +269,11 @@ function getCsvPath(string $pairName, string $alertTimeStr): string
     }
 
     if (!$datasetDir) {
-        error_log("CSV ROUTING ERROR: Dataset base directory not found.");
-        return '';
+        // no local dataset folder at all: use the GitHub day file (cached)
+        $istDayOnly = (new DateTime('@' . $timestamp))->setTimezone($istTimezone)->format('Y-m-d');
+        $c = plotCachedPath($cleanPair, $istDayOnly);
+        if ($c === '' && $allowRemote) $c = plotGithubDayCsv($cleanPair, $istDayOnly);
+        return $c;
     }
 
     /*
@@ -157,12 +291,11 @@ function getCsvPath(string $pairName, string $alertTimeStr): string
     if ($timestamp < $cutoffBeforeJune) {
 
         // Date-specific historical file: BEFORE-JUN-2025/PAIR/FX_PAIR-YYYY-MM-DD.csv
-        // last_alert_time for these trades was stored as IST, so date string is already IST date
+        // signal_generation_ist for these trades was stored as IST, so date string is already IST date
         $alertDate    = substr($alertTimeStr, 0, 10); // 'YYYY-MM-DD' (IST date)
         $dateFileName = 'FX_' . $cleanPair . '-' . $alertDate . '.csv';
         $candidatePaths[] = $datasetDir . '/BEFORE-JUN-2025/' . $cleanPair . '/' . $dateFileName;
-        // Fallback: rolling file (in case one was placed there)
-        $candidatePaths[] = $datasetDir . '/BEFORE-JUN-2025/' . $fileName;
+        // (the rolling file is only a LAST-resort fallback below, after the exact day has been tried on GitHub)
 
     } elseif ($timestamp < $cutoffMarch2026) {
 
@@ -172,9 +305,31 @@ function getCsvPath(string $pairName, string $alertTimeStr): string
 
     } else {
 
-        // March 2026 onward
-        $candidatePaths[] =
-            $datasetDir . '/dataset/' . $fileName;
+        // March 2026 onward — dated file inside per-pair subfolder
+        // e.g. dataset/dataset/AUDCAD/FX_AUDCAD-2026-09-15.csv
+        $alertDate = (new DateTime('@' . $timestamp))
+                        ->setTimezone($istTimezone)
+                        ->format('Y-m-d');
+
+        $candidatePaths[] = $datasetDir . '/dataset/' . $cleanPair
+                          . '/FX_' . $cleanPair . '-' . $alertDate . '.csv';
+
+    }
+
+    /*
+     * 1) exact files for this day first
+     * 2) the GitHub day file for this IST day (downloaded once, then cached in plot/csv_cache)
+     * 3) only then the loose / rolling fallbacks (they may belong to a different period)
+     */
+    foreach (array_values(array_unique($candidatePaths)) as $exact) {
+        if (file_exists($exact) && is_readable($exact)) return $exact;
+    }
+    $istDay = (new DateTime('@' . $timestamp))->setTimezone($istTimezone)->format('Y-m-d');
+    $cachedDay = plotCachedPath($cleanPair, $istDay);
+    if ($cachedDay !== '') return $cachedDay;
+    if ($allowRemote) {
+        $remoteDay = plotGithubDayCsv($cleanPair, $istDay);
+        if ($remoteDay !== '') return $remoteDay;
     }
 
     /*
@@ -206,7 +361,7 @@ function getCsvPath(string $pairName, string $alertTimeStr): string
         }
     }
 
-    error_log(
+    if ($allowRemote) error_log(
         "CSV NOT FOUND: pair={$cleanPair}, " .
         "alertTime={$alertTimeStr}, " .
         "timestamp={$timestamp}, " .
@@ -262,53 +417,37 @@ function resolveOutcomeTimestamp($value, int $alertTimestamp = 0): ?int
     $value = trim((string)$value);
     if ($value === '' || $value === '0000-00-00 00:00:00') return null;
 
-    $candidates = [];
-    try { $candidates['ist'] = (new DateTime($value, $istTimezone))->getTimestamp(); } catch (Exception $e) {}
-    try { $candidates['utc'] = (new DateTime($value, $utcTimezone))->getTimestamp(); } catch (Exception $e) {}
-    if (!$candidates) return null;
-
-    if ($alertTimestamp > 0) {
-        $valid = array_filter($candidates, static fn($ts) => $ts >= $alertTimestamp);
-        if ($valid) return min($valid);
-    }
-    return $candidates['ist'] ?? reset($candidates);
+    // signal_evaluation is stored in IST for every row
+    try { return (new DateTime($value, $istTimezone))->getTimestamp(); } catch (Exception $e) { return null; }
 }
 
 function generateTradeChartGD($tradeId, $savePath = null) {
     global $conn, $istTimezone, $utcTimezone;
 
     // 1. Fetch trade info
-    $query = "SELECT p.*, o.trade_result, o.win_loss_time, o.win_loss_price,
-                     UNIX_TIMESTAMP(p.last_alert_time) AS trigger_unixtime
+    $query = "SELECT p.*, o.trade_result, o.signal_evaluation, o.win_loss_price, o.win_type,
+                     (TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',p.signal_generation_ist)-19800) AS trigger_unixtime
               FROM prediction_trade_data p
               LEFT JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
-              INNER JOIN raw_trade_data r ON p.raw_trade_id = r.id
               WHERE p.raw_trade_id = " . (int)$tradeId . " LIMIT 1";
     $res = $conn->query($query);
     $tradeRes = $res ? $res->fetch_assoc() : null;
     if (!$tradeRes) return false;
 
-    $alertTimeUTC = $tradeRes['last_alert_time'] ?? '';
+    $alertTimeUTC = $tradeRes['signal_generation_ist'] ?? '';
     if (empty($alertTimeUTC) || $alertTimeUTC === '0000-00-00 00:00:00') {
         return false;
     }
 
     /*
-     * IMPORTANT: Timezone-aware alert timestamp resolution.
-     * - Historical trades (pre-2025-06-01): last_alert_time was stored as IST
-     *   by the recovery script. Parse as Asia/Kolkata.
-     * - Live trades (post-2025-06-01): last_alert_time is stored as UTC.
-     *   Parse as UTC (original behaviour).
+     * signal_generation_ist is stored as IST for every row (no historical/live split any more),
+     * so it is always parsed as Asia/Kolkata. (variable name $alertTimeUTC kept; value is IST)
      */
-    $isHistoricalTrade = (substr($alertTimeUTC, 0, 10) < '2025-06-01');
     try {
-        $alertTZ = $isHistoricalTrade ? $istTimezone : $utcTimezone;
-        $alertDT = new DateTime($alertTimeUTC, $alertTZ);
+        $alertDT = new DateTime($alertTimeUTC, $istTimezone);
         $alertTimestamp = $alertDT->getTimestamp();
     } catch (Exception $e) {
-        $alertTimestamp = $isHistoricalTrade
-            ? strtotime($alertTimeUTC . ' Asia/Kolkata')
-            : strtotime($alertTimeUTC . ' UTC');
+        $alertTimestamp = strtotime($alertTimeUTC . ' Asia/Kolkata');
     }
 
     if (!$alertTimestamp) {
@@ -443,13 +582,23 @@ function generateTradeChartGD($tradeId, $savePath = null) {
     ];
 
     // Win/Loss Outcome marker
+    $wtLabel = (($tradeRes['win_type'] ?? '') !== '' && strtolower((string)($tradeRes['trade_result'] ?? '')) === 'win') ? ' (' . $tradeRes['win_type'] . ')' : '';
     $winLossTimestamp = resolveOutcomeTimestamp(
-        $tradeRes['win_loss_time'] ?? '',
+        $tradeRes['signal_evaluation'] ?? '',
         $alertTimestamp
     );
 
     if ($winLossTimestamp !== null) {
         $outcomeVal = strtolower($tradeRes['trade_result'] ?? '');
+        // mark the trade candle(s): Direct = candle 1 only; MTG1 win / loss = candle 1 then candle 2
+        if ($outcomeVal === 'win' || $outcomeVal === 'loss') {
+            if ($outcomeVal === 'win' && strtolower((string)($tradeRes['win_type'] ?? '')) === 'direct') {
+                $patternAlerts[] = ['time' => $winLossTimestamp, 'type' => 'trade_candle', 'text' => 'TRADE 1'];
+            } else {
+                $patternAlerts[] = ['time' => $winLossTimestamp - 300, 'type' => 'trade_candle', 'text' => 'TRADE 1'];
+                $patternAlerts[] = ['time' => $winLossTimestamp, 'type' => 'trade_candle', 'text' => 'TRADE 2 (MTG1)'];
+            }
+        }
         if ($outcomeVal === 'win') {
             $patternAlerts[] = [
                 'time' => $winLossTimestamp,
@@ -479,28 +628,17 @@ function generateTradeChartGD($tradeId, $savePath = null) {
         }
     }
 
-    // Draw target line AFTER candlesticks so it is always visible on top.
-    // Computed here so $candlestickData and $candleWidth are ready.
-    $alertStartX = $plotX1;
-    for ($i = 0; $i < $numCandles; $i++) {
-        if ($alertTimestamp >= $candlestickData[$i]['time'] && $alertTimestamp < ($candlestickData[$i]['time'] + 300)) {
-            $startIndex = max(0, $i - 3);
-            $alertStartX = $plotX1 + $startIndex * $candleWidth + $candleWidth / 2;
-            break;
-        }
-    }
-
-    $targetPriceY = $priceToY((float)$tradeRes['price_target']);
-    $targetColor  = imagecolorallocate($im, 251, 191, 36); // amber — distinct from loss red
-    for ($x = $alertStartX; $x < $plotX2; $x += 10) {
-        imageline($im, $x, $targetPriceY, min($x + 5, $plotX2), $targetPriceY, $targetColor);
-    }
-    imagestring($im, 2, $plotX2 - 185, $targetPriceY - 14, "TARGET: " . number_format($tradeRes['price_target'], 5), $targetColor);
-
     // Sort alerts by time
     usort($patternAlerts, function($a, $b) {
         return $a['time'] <=> $b['time'];
     });
+
+    // Unified chart style (plot/chart_style.php): C1-C5, S1..Sn streak, #n candle numbers, WIN/lose per candle,
+    // target + C3 50% lines, TRADE / MTG1 bands. Falls back to the old renderer below only if it cannot draw.
+    if (function_exists('plotRenderStrategyChart')) {
+        $styled = plotRenderStrategyChart($candlestickData, $tradeRes, (int)$alertTimestamp, $winLossTimestamp, $savePath);
+        if ($styled === true) return true;
+    }
 
     // 2. Initialize Image (Aspect ratio 1.8 matching FPDF)
     $imgWidth = 1200;
@@ -644,6 +782,23 @@ function generateTradeChartGD($tradeId, $savePath = null) {
         imagefilledrectangle($im, $cX - $w/2, $volY1, $cX + $w/2, $volY2, $cColor);
     }
 
+    // Draw target price line on top of candlesticks
+    $alertStartX = $plotX1;
+    for ($i = 0; $i < $numCandles; $i++) {
+        if ($alertTimestamp >= $candlestickData[$i]['time'] && $alertTimestamp < ($candlestickData[$i]['time'] + 300)) {
+            $startIndex = max(0, $i - 3);
+            $alertStartX = $plotX1 + $startIndex * $candleWidth + $candleWidth / 2;
+            break;
+        }
+    }
+
+    $targetPriceY = $priceToY((float)$tradeRes['price_target']);
+    $targetColor  = imagecolorallocate($im, 251, 191, 36); // amber — distinct from loss red
+    for ($x = $alertStartX; $x < $plotX2; $x += 10) {
+        imageline($im, $x, $targetPriceY, min($x + 5, $plotX2), $targetPriceY, $targetColor);
+    }
+    imagestring($im, 2, $plotX2 - 185, $targetPriceY - 14, "TARGET: " . number_format($tradeRes['price_target'], 5), $targetColor);
+
     // Draw Markers
     foreach ($patternAlerts as $a) {
         $cIndex = -1;
@@ -686,7 +841,7 @@ function generateTradeChartGD($tradeId, $savePath = null) {
                 $cX + 6, $arrowY2 - 3
             ], 3, $greenColor);
 
-            imagestring($im, 2, $cX - 35, $arrowY1 - 15, "WIN OUTCOME", $greenColor);
+            imagestring($im, 2, $cX - 35, $arrowY1 - 15, "WIN OUTCOME" . $wtLabel, $greenColor);
         }
         elseif ($a['type'] === 'loss_outcome') {
             $cHighY = $priceToY($c['high']);
@@ -702,6 +857,10 @@ function generateTradeChartGD($tradeId, $savePath = null) {
             ], 3, $redColor);
 
             imagestring($im, 2, $cX - 40, $arrowY1 - 15, "LOSS OUTCOME", $redColor);
+        }
+        elseif ($a['type'] === 'trade_candle') {
+            $cLowY2 = $priceToY($c['low']);
+            imagestring($im, 2, $cX - 12, $cLowY2 + 6, $a['text'], $blueColor);
         }
         elseif ($a['type'] === 'custom') {
             $cHighY = $priceToY($c['high']);

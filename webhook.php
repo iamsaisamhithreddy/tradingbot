@@ -175,7 +175,7 @@ else
                 $msg  = "Hello, $firstName ! 😊\n\n";
                 $msg .= "Thank you for using our bot, we wish you a happy trading!\n\n";
                 $msg .= "🆔 Your Chat ID is: *$chatId*\n";
-                $msg .= "📌 Please send your Chat ID to admin for activation. *t.me/saigaming1_owner*";
+                $msg .= "📌 Please send your Chat ID to admin for activation. *t.me/saisamhithreddy*";
                 sendMessage($chatId,$msg,true);
             }
 
@@ -200,8 +200,8 @@ elseif (strpos($text, '/analyze') === 0 || strpos($text, '/analyse') === 0)
                     $dayShort = trim($parts[2]);
                     if (isset($dayMap[$dayShort])) 
                     {
-                        // Convert UTC to IST to ensure accurate day filtering
-                        $dayQuery = " AND DAYNAME(CONVERT_TZ(last_alert_time, '+00:00', '+05:30')) = '{$dayMap[$dayShort]}'";
+                        // signal_generation_ist is already IST -> filter the weekday directly
+                        $dayQuery = " AND DAYNAME(signal_generation_ist) = '{$dayMap[$dayShort]}'";
                     }
                 }
 
@@ -268,17 +268,17 @@ elseif ($text === '/status')
     $validTrades = $wins + $losses;
     $winRate = ($validTrades > 0) ? round(($wins / $validTrades) * 100, 2) : 0;
 
-    // 2. Month-wise Stats Query (Updated to use 'last_alert_time')
+    // 2. Month-wise Stats Query (Updated to use 'signal_generation_ist')
     $monthlySql = "
         SELECT 
-            DATE_FORMAT(last_alert_time, '%M %Y') AS month_year,
+            DATE_FORMAT(signal_generation_ist, '%M %Y') AS month_year,
             COUNT(*) as total_signals,
             SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) as total_wins,
             SUM(CASE WHEN trade_result = 'loss' THEN 1 ELSE 0 END) as total_losses
         FROM prediction_trade_data
-        WHERE last_alert_time IS NOT NULL
-        GROUP BY DATE_FORMAT(last_alert_time, '%Y-%m'), month_year
-        ORDER BY DATE_FORMAT(last_alert_time, '%Y-%m') DESC
+        WHERE signal_generation_ist IS NOT NULL
+        GROUP BY DATE_FORMAT(signal_generation_ist, '%Y-%m'), month_year
+        ORDER BY DATE_FORMAT(signal_generation_ist, '%Y-%m') DESC
     ";
     
     $monthlyResult = $conn->query($monthlySql);
@@ -473,7 +473,7 @@ elseif ($text === '/status')
             $id = intval(substr($text, strlen('/trade_enquiry')));
         
             // Added price_target field raw allocation variable to the select statement to fetch it separately from formatted string
-            $stmt = $conn->prepare("SELECT raw_trade_id, pair_name, price_target, trade_direction, sent_status, trade_result, updated_at FROM prediction_trade_data WHERE raw_trade_id=?");
+            $stmt = $conn->prepare("SELECT raw_trade_id, pair_name, price_target, trade_direction, sent_status, trade_result, signal_evaluation FROM prediction_trade_data WHERE raw_trade_id=?");
             $stmt->bind_param("i", $id);
             $stmt->execute();
             $stmt->bind_result($rid, $pair, $price_raw, $direction, $sent_status, $Trade_result ,$updated_at);
@@ -538,7 +538,7 @@ elseif ($text === '/status')
             if ($limit > 500) $limit = 500; // prevent memory crash
 
             $result = $conn->query("
-                SELECT raw_trade_id, pair_name,trade_result, price_target, trade_direction, updated_at
+                SELECT raw_trade_id, pair_name,trade_result, price_target, trade_direction, signal_evaluation
                 FROM prediction_trade_data
                 ORDER BY raw_trade_id DESC
                 LIMIT $limit"
@@ -568,7 +568,7 @@ elseif ($text === '/status')
                     $rawTarget = floatval($row['price_target']); // Raw float value for drawing the line
                     $target    = number_format($rawTarget, 5);  // Formatted string for text display
                     $direction = strtoupper($row['trade_direction']) === 'DOWN' ? 'SELL' : 'BUY';
-                    $displayTime = $row['updated_at'];
+                    $displayTime = $row['signal_evaluation'];
                     $ts = strtotime($displayTime);
 
                     $chartData = fetchPatternById($rid);
@@ -754,16 +754,17 @@ elseif ($text === '/status')
             $startIST = (clone $nowIST)->setTime(0, 0, 0);
             $endIST   = (clone $nowIST)->setTime(23, 59, 59);
 
-            // Convert IST → UTC for DB filtering
-            $startUTC = (clone $startIST)->setTimezone($tzUTC)->format('Y-m-d H:i:s');
-            $endUTC   = (clone $endIST)->setTimezone($tzUTC)->format('Y-m-d H:i:s');
+            // signal_generation_ist is stored in IST -> filter with the IST day window directly (no UTC conversion;
+            // also lets MySQL use the index on signal_generation_ist because the column is not wrapped in CONVERT_TZ)
+            $startUTC = $startIST->format('Y-m-d H:i:s');   // (variable names kept; values are IST now)
+            $endUTC   = $endIST->format('Y-m-d H:i:s');
 
             $todayISTDate = $nowIST->format('Y-m-d');
 
 
-            $sql = "SELECT raw_trade_id, pair_name, price_target, trade_direction, updated_at,
-            CONVERT_TZ(last_alert_time, '+00:00', '+05:30') AS last_alert_ist
-            FROM prediction_trade_data WHERE last_alert_time BETWEEN '$startUTC' AND '$endUTC'
+            $sql = "SELECT raw_trade_id, pair_name, price_target, trade_direction, signal_evaluation,
+            signal_generation_ist AS last_alert_ist
+            FROM prediction_trade_data WHERE signal_generation_ist BETWEEN '$startUTC' AND '$endUTC'
             ORDER BY raw_trade_id ASC";
 
             $res = $conn->query($sql);
@@ -810,7 +811,7 @@ elseif ($text === '/status')
                     $pair      = $row['pair_name'];
                     $target    = number_format($row['price_target'], 5);
                     $direction = strtoupper($row['trade_direction']) === 'DOWN' ? 'SELL' : 'BUY';
-                    $displayTime = $row['updated_at'];
+                    $displayTime = $row['signal_evaluation'];
                     $ts = strtotime($displayTime);
                     $timeIST = date('d M Y H:i:s', strtotime($row['last_alert_ist']));
 
@@ -1259,14 +1260,14 @@ function sendDocument($chatId, $filePath)
 function fetchPatternById($id) 
 {
     global $conn; 
-    $sql = "SELECT pair_name, created_at, O1, H1, L1, C1, O2, H2, L2, C2, O3, H3, L3, C3, O4, H4, L4, C4, O5, H5, L5, C5 FROM raw_trade_data WHERE id = ?";
+    $sql = "SELECT pair_name, signal_generation_ist, O1, H1, L1, C1, O2, H2, L2, C2, O3, H3, L3, C3, O4, H4, L4, C4, O5, H5, L5, C5 FROM raw_trade_data WHERE id = ?";
     $stmt = $conn->prepare($sql);
     $stmt->bind_param("i", $id);
     $stmt->execute();
-    
+
     $row = [];
     $stmt->bind_result(
-        $row['pair_name'], $row['created_at'],
+        $row['pair_name'], $row['signal_generation_ist'],
         $row['O1'], $row['H1'], $row['L1'], $row['C1'],
         $row['O2'], $row['H2'], $row['L2'], $row['C2'],
         $row['O3'], $row['H3'], $row['L3'], $row['C3'],
@@ -1292,17 +1293,17 @@ function fetchPatternById($id)
         ];
     }
     
-    return ['data' => $candles, 'pair' => $row['pair_name'], 'time' => $row['created_at']];
+    return ['data' => $candles, 'pair' => $row['pair_name'], 'time' => $row['signal_generation_ist']];
 }
 
 
-function drawPatternChart($candles, $pairName, $id, $time, $outputPath, $targetPrice = null) 
+function drawPatternChart($candles, $pairName, $id, $time, $outputPath, $targetPrice = null)
 {
     if (!function_exists('imagecreatetruecolor')) return "GD Library Missing.";
 
-    $dt = new DateTime($time, new DateTimeZone('UTC')); 
-    $dt->setTimezone(new DateTimeZone('Asia/Kolkata'));
-    
+    // $time is signal_generation_ist = IST wall-clock time (no UTC -> IST shift any more)
+    $dt = new DateTime($time, new DateTimeZone('Asia/Kolkata'));
+
     $istTime = $dt->format('d-M-Y h:i A'); 
 
     $w = 800; $h = 600; $margin = 60;

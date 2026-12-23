@@ -35,7 +35,7 @@ function listDirectory($dir, $rootDir, $baseUrl)
     }
 }
 
-// Build the public base URL (e.g., https://saireddy.site)
+// Build the public base URL (e.g., https://tradeedify.in)
 $baseUrl = $protocol . $domain;
 
 // Get current directory

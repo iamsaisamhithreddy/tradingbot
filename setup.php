@@ -83,8 +83,9 @@ CREATE TABLE raw_trade_data (
   O3 DOUBLE NOT NULL, H3 DOUBLE NOT NULL, L3 DOUBLE NOT NULL, C3 DOUBLE NOT NULL,
   O4 DOUBLE NOT NULL, H4 DOUBLE NOT NULL, L4 DOUBLE NOT NULL, C4 DOUBLE NOT NULL,
   O5 DOUBLE NOT NULL, H5 DOUBLE NOT NULL, L5 DOUBLE NOT NULL, C5 DOUBLE NOT NULL,
-  created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (id)
+  signal_generation_ist DATETIME NULL DEFAULT NULL,   -- IST wall-clock time of the alert candle (not UTC)
+  PRIMARY KEY (id),
+  KEY idx_pair_signal (pair_name, signal_generation_ist)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
 ";
 
@@ -97,9 +98,11 @@ CREATE TABLE prediction_trade_data (
   trade_direction ENUM('UP','DOWN') DEFAULT NULL,
   sent_status TINYINT(1) DEFAULT NULL,
   trade_result VARCHAR(20) DEFAULT NULL,
-  last_alert_time DATETIME DEFAULT NULL,
-  updated_at DATETIME DEFAULT NULL,
+  reason VARCHAR(255) DEFAULT NULL,
+  signal_generation_ist DATETIME DEFAULT NULL,        -- IST time the signal was generated
+  signal_evaluation DATETIME DEFAULT NULL,            -- IST time the result was decided
   PRIMARY KEY (raw_trade_id),
+  KEY idx_pred_signal (signal_generation_ist),
   CONSTRAINT fk_prediction_raw_trade
     FOREIGN KEY (raw_trade_id)
     REFERENCES raw_trade_data(id)

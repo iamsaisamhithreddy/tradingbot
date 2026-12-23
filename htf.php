@@ -63,7 +63,8 @@ function getHtfChartData($pairName, $alertTimeStr, $tradeDirection) {
     if (!file_exists($csvPath)) { $out['status'] = 'MISSING_CSV'; return $out; }
 
     try {
-        $dtUTC = new DateTime($alertTimeStr, new DateTimeZone('UTC'));
+        // $alertTimeStr is signal_generation_ist = IST wall clock (variable name kept)
+        $dtUTC = new DateTime($alertTimeStr, new DateTimeZone('Asia/Kolkata'));
         $alertTimestamp = $dtUTC->getTimestamp();
     } catch (Exception $e) { return $out; }
 
@@ -138,7 +139,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && !isset($_GET['mode'])) {
         $alignedCount = 0; $againstCount = 0; $skippedCount = 0; $skippedReasons = [];
         $alignedWins = 0; $alignedLosses = 0; $againstWins = 0; $againstLosses = 0;
 
-        $sql = "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.last_alert_time,
+        $sql = "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.signal_generation_ist,
                        COALESCE(o.trade_result, p.trade_result) AS final_result
                 FROM prediction_trade_data p
                 LEFT JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
@@ -151,7 +152,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && !isset($_GET['mode'])) {
 
         $processedThisBatch = 0;
         while ($row = $result->fetch_assoc()) {
-            $status = checkHtfAlignmentFactor($row['pair_name'], $row['last_alert_time'], strtoupper($row['trade_direction']));
+            $status = checkHtfAlignmentFactor($row['pair_name'], $row['signal_generation_ist'], strtoupper($row['trade_direction']));
             $outcome = strtolower($row['final_result'] ?? '');
 
             if ($status === 'ALIGNED') {
@@ -204,7 +205,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && isset($_GET['mode']) && $_G
 
         $whereSql = 'WHERE ' . implode(' AND ', $where);
 
-        $sql = "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.last_alert_time,
+        $sql = "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.signal_generation_ist,
                        COALESCE(o.trade_result, p.trade_result) AS final_result
                 FROM prediction_trade_data p
                 LEFT JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
@@ -229,7 +230,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && isset($_GET['mode']) && $_G
         while ($row = $result->fetch_assoc()) {
             $processedThisBatch++;
             $dir = strtoupper($row['trade_direction']);
-            $chart = getHtfChartData($row['pair_name'], $row['last_alert_time'], $dir);
+            $chart = getHtfChartData($row['pair_name'], $row['signal_generation_ist'], $dir);
             $outcome = strtolower($row['final_result'] ?? '');
 
             if ($alignFilter !== '' && $chart['status'] !== $alignFilter) continue;
@@ -238,7 +239,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && isset($_GET['mode']) && $_G
                 'raw_trade_id' => $row['raw_trade_id'],
                 'pair_name'    => $row['pair_name'],
                 'direction'    => $dir,
-                'alert_time'   => $row['last_alert_time'],
+                'alert_time'   => $row['signal_generation_ist'],
                 'result'       => $outcome,
                 'status'       => $chart['status'],
                 'htf_trend'    => $chart['htfTrend'],

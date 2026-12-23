@@ -119,15 +119,14 @@ while ($current <= $endDt) {
 
             $direction = ($alert === 1) ? 'UP' : 'DOWN';
 
-            // Timestamps derived from CSV UNIX time — NOT today
-            $candleUtc = clone $candle['dt'];
-            $candleUtc->setTimezone($UTC);
-            $createdAtUTC    = $candleUtc->format('Y-m-d H:i:s');
+            // Timestamps derived from CSV UNIX time (converted to IST) — NOT today.
+            // raw_trade_data.signal_generation_ist and prediction_trade_data.signal_generation_ist are both IST.
             $lastAlertTimeIST = $candle['dt']->format('Y-m-d H:i:s');
+            $createdAtUTC     = $lastAlertTimeIST;     // (variable name kept; value is IST now)
 
             // ---- raw_trade_data: check or insert ----
             $chk = $conn->prepare(
-                "SELECT id FROM raw_trade_data WHERE pair_name = ? AND created_at = ? LIMIT 1"
+                "SELECT id FROM raw_trade_data WHERE pair_name = ? AND signal_generation_ist = ? LIMIT 1"
             );
             $chk->bind_param('ss', $pair, $createdAtUTC);
             $chk->execute();
@@ -150,7 +149,7 @@ while ($current <= $endDt) {
 
                 $stmt = $conn->prepare(
                     "INSERT INTO raw_trade_data
-                     (pair_name,O1,H1,L1,C1,O2,H2,L2,C2,O3,H3,L3,C3,O4,H4,L4,C4,O5,H5,L5,C5,created_at)
+                     (pair_name,O1,H1,L1,C1,O2,H2,L2,C2,O3,H3,L3,C3,O4,H4,L4,C4,O5,H5,L5,C5,signal_generation_ist)
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                 );
                 $stmt->bind_param(
@@ -181,17 +180,17 @@ while ($current <= $endDt) {
                 // ---- prediction_trade_data: upsert ----
                 $stmt2 = $conn->prepare(
                     "INSERT INTO prediction_trade_data
-                     (raw_trade_id, pair_name, price_target, trade_direction, sent_status, trade_result, last_alert_time, updated_at)
-                     VALUES (?, ?, ?, ?, 1, 'pending', ?, NOW())
+                     (raw_trade_id, pair_name, price_target, trade_direction, sent_status, trade_result, signal_generation_ist, signal_evaluation)
+                     VALUES (?, ?, ?, ?, 1, 'pending', ?, ?)
                      ON DUPLICATE KEY UPDATE
                          price_target      = VALUES(price_target),
                          trade_direction   = VALUES(trade_direction),
                          sent_status       = 1,
                          trade_result      = IF(trade_result = 'pending', 'pending', trade_result),
-                         last_alert_time   = VALUES(last_alert_time),
-                         updated_at        = NOW()"
+                         signal_generation_ist   = VALUES(signal_generation_ist)"
                 );
-                $stmt2->bind_param('isdss', $rawId, $pair, $priceTarget, $direction, $lastAlertTimeIST);
+                // signal_evaluation starts as the alert time (IST) until the evaluator decides the result; never NOW()
+                $stmt2->bind_param('isdsss', $rawId, $pair, $priceTarget, $direction, $lastAlertTimeIST, $lastAlertTimeIST);
 
                 if (!$stmt2->execute()) {
                     echo "  ❌ pred UPSERT FAILED [{$pair}]: {$stmt2->error}\n";

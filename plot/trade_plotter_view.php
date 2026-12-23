@@ -26,6 +26,11 @@
     .filter-pill.win.active  { background: rgba(16,185,129,.15); border-color: #10b981; color: #34d399; }
     .filter-pill.loss.active { background: rgba(239,68,68,.15);  border-color: #ef4444; color: #f87171; }
     .filter-pill.snf.active  { background: rgba(245,158,11,.15); border-color: #f59e0b; color: #fbbf24; }
+    .filter-pill.direct.active { background: rgba(16,185,129,.15); border-color: #10b981; color: #34d399; }
+    .filter-pill.mtg.active  { background: rgba(168,85,247,.18); border-color: #a855f7; color: #c4b5fd; }
+    .srv-filter { display:grid; grid-template-columns: 1fr 1fr; gap:6px; margin-bottom:10px; font-size:11px; color: var(--text-secondary, #94a3b8); }
+    .srv-filter select, .srv-filter input { width:100%; box-sizing:border-box; padding:5px; border-radius:6px; border:1px solid var(--border-color, #334155); background:#0b121f; color:#e2e8f0; font-size:12px; }
+    .srv-filter button { grid-column: 1 / span 2; }
     </style>
 </head>
 <body>
@@ -49,6 +54,8 @@
                 <button class="filter-pill active" data-outcome="all"    onclick="setOutcomeFilter(this)">All</button>
                 <button class="filter-pill win"    data-outcome="win"    onclick="setOutcomeFilter(this)">&#9650; Wins</button>
                 <button class="filter-pill loss"   data-outcome="loss"   onclick="setOutcomeFilter(this)">&#9660; Losses</button>
+                <button class="filter-pill direct" data-outcome="direct" onclick="setOutcomeFilter(this)">&#9650; Direct</button>
+                <button class="filter-pill mtg"    data-outcome="mtg1"   onclick="setOutcomeFilter(this)">&#9650; MTG1</button>
                 <button class="filter-pill snf"    data-outcome="setup_not_formed" onclick="setOutcomeFilter(this)">&#8212; Not Formed</button>
             </div>
             <div style="display: flex; gap: 6px; margin-bottom: 15px;">
@@ -56,6 +63,24 @@
                 <button class="chart-btn" style="background: var(--gradient-blue); border-color: var(--accent-blue); padding: 8px 10px; flex: 1;" onclick="loadTradeByIdInput()">Load ID</button>
                 <button class="chart-btn" id="btn-generate-pdf" style="background: var(--gradient-blue); border-color: var(--accent-blue); padding: 8px 10px;" onclick="generateCheckedPdf()">ðŸ“„ PDF</button>
             </div>
+            <form method="get" class="srv-filter" title="Load trades from the database with these filters (newest first)">
+                <label>Outcome
+                    <select name="f_outcome">
+                        <?php foreach (['all' => 'All', 'win' => 'Wins (Direct + MTG1)', 'direct' => 'Wins - Direct only', 'mtg1' => 'Wins - MTG1 only', 'loss' => 'Losses', 'setup_not_formed' => 'Setup not formed'] as $ov => $ol): ?>
+                        <option value="<?= $ov ?>"<?= (($_GET['f_outcome'] ?? 'all') === $ov) ? ' selected' : '' ?>><?= $ol ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </label>
+                <label>Pair <input name="f_pair" value="<?= htmlspecialchars((string)($_GET['f_pair'] ?? ''), ENT_QUOTES) ?>" placeholder="EURUSD"></label>
+                <label>From <input type="date" name="f_from" value="<?= htmlspecialchars((string)($_GET['f_from'] ?? ''), ENT_QUOTES) ?>"></label>
+                <label>To <input type="date" name="f_to" value="<?= htmlspecialchars((string)($_GET['f_to'] ?? ''), ENT_QUOTES) ?>"></label>
+                <label>How many
+                    <select name="f_limit">
+                        <?php foreach ([100, 300, 1000, 3000] as $lv): ?><option value="<?= $lv ?>"<?= ((int)($_GET['f_limit'] ?? 100) === $lv) ? ' selected' : '' ?>><?= $lv ?></option><?php endforeach; ?>
+                    </select>
+                </label>
+                <label>&nbsp;<button class="chart-btn" style="padding:6px 10px;">Load trades</button></label>
+            </form>
             <div class="trade-list" id="trade-list">
                 <?php require __DIR__ . '/trade_list_partial.php'; ?>
             </div>

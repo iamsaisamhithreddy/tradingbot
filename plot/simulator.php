@@ -10,8 +10,8 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && isset($_GET['get_signals'])
     header('Content-Type: application/json');
 
     $sql = "SELECT p.raw_trade_id, p.pair_name, p.trade_direction, p.price_target,
-                   p.last_alert_time,
-                   o.trade_result, o.win_loss_time, o.win_loss_price
+                   p.signal_generation_ist,
+                   o.trade_result, o.signal_evaluation, o.win_loss_price
             FROM prediction_trade_data p
             INNER JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
             WHERE o.trade_result IN ('win', 'loss')
@@ -23,7 +23,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && isset($_GET['get_signals'])
     if ($res) {
         while ($row = $res->fetch_assoc()) {
             try {
-                $dt = new DateTime($row['last_alert_time'], $utcTimezone);
+                $dt = new DateTime($row['signal_generation_ist'], $istTimezone);
                 $alertUnix = $dt->getTimestamp();
             } catch (Exception $e) {
                 $alertUnix = 0;
@@ -34,10 +34,10 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === '1' && isset($_GET['get_signals'])
                 'pair'        => $row['pair_name'],
                 'direction'   => $row['trade_direction'],
                 'target'      => (float)$row['price_target'],
-                'alertTime'   => $row['last_alert_time'],
+                'alertTime'   => $row['signal_generation_ist'],
                 'alertUnix'   => $alertUnix,
                 'result'      => $row['trade_result'] ?? 'pending',
-                'winLossTime' => $row['win_loss_time'],
+                'winLossTime' => $row['signal_evaluation'],
                 'winLossPrice'=> $row['win_loss_price'] !== null ? (float)$row['win_loss_price'] : null,
             ];
         }

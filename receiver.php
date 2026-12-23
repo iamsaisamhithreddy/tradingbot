@@ -40,9 +40,12 @@ for ($i = 0; $i < 5; $i++) {
 }
 
 
-$sql = "INSERT INTO raw_trade_data 
-(pair_name, O1, H1, L1, C1, O2, H2, L2, C2, O3, H3, L3, C3, O4, H4, L4, C4, O5, H5, L5, C5)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+// signal_generation_ist has no DB default: the signal time is written explicitly, in IST (Asia/Kolkata wall clock)
+$signalIst = (new DateTime('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d H:i:s');
+
+$sql = "INSERT INTO raw_trade_data
+(pair_name, O1, H1, L1, C1, O2, H2, L2, C2, O3, H3, L3, C3, O4, H4, L4, C4, O5, H5, L5, C5, signal_generation_ist)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 $stmt = $conn->prepare($sql);
 if (!$stmt) {
@@ -51,13 +54,14 @@ if (!$stmt) {
 }
 
 
-$stmt->bind_param("sdddddddddddddddddddd",
-    $ticker, 
+$stmt->bind_param("s" . str_repeat("d", 20) . "s",      // pair, 20 OHLC doubles, signal_generation_ist
+    $ticker,
     $params['O1'], $params['H1'], $params['L1'], $params['C1'],
     $params['O2'], $params['H2'], $params['L2'], $params['C2'],
     $params['O3'], $params['H3'], $params['L3'], $params['C3'],
     $params['O4'], $params['H4'], $params['L4'], $params['C4'],
-    $params['O5'], $params['H5'], $params['L5'], $params['C5']
+    $params['O5'], $params['H5'], $params['L5'], $params['C5'],
+    $signalIst
 );
 
 if (!$stmt->execute()) {

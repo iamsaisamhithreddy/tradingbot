@@ -1,5 +1,12 @@
 <?php
-
+// ── LOCK FILE GUARD (auto-added) ──────────────────────────────────────────
+$__lock = '/tmp/process_delete_queue.lock';
+if (file_exists($__lock) && (time() - filemtime($__lock) < 58)) {
+    exit(0); // already running, skip this minute
+}
+touch($__lock);
+register_shutdown_function(function() use ($__lock) { @unlink($__lock); });
+// ─────────────────────────────────────────────────────────────────────────
 require 'db.php'; // only needed if your $botToken lives in db.php
 
 date_default_timezone_set('Asia/Kolkata');

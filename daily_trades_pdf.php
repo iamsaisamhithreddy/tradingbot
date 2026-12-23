@@ -14,9 +14,7 @@ while($row = $resChats->fetch_assoc()){
 }
 
 // --- Trades Query ---
-$SOURCE_TZ = '+00:00'; 
-$IST_TZ    = '+05:30';
-
+// signal_generation_ist / signal_evaluation are both stored in IST: no time-zone conversion in SQL.
 $tzIST = new DateTimeZone('Asia/Kolkata');
 $nowIST = new DateTime('now', $tzIST);
 $startISTdt = clone $nowIST; $startISTdt->setTime(0,0,0);
@@ -32,13 +30,11 @@ $sql = "
         price_target,
         trade_direction, 
         trade_result,
-        updated_at,
-        CONVERT_TZ(updated_at, '$SOURCE_TZ', '$IST_TZ') AS updated_ist
+        signal_evaluation,
+        signal_evaluation AS updated_ist
     FROM prediction_trade_data
-    WHERE updated_at BETWEEN
-          CONVERT_TZ('$startIST', '$IST_TZ', '$SOURCE_TZ') AND
-          CONVERT_TZ('$endIST',   '$IST_TZ', '$SOURCE_TZ')
-          AND DATE(last_alert_time) = DATE(updated_at)
+    WHERE signal_evaluation BETWEEN '$startIST' AND '$endIST'
+          AND DATE(signal_generation_ist) = DATE(signal_evaluation)
     ORDER BY raw_trade_id ASC
 ";
 $res = $conn->query($sql);
@@ -75,7 +71,7 @@ if($res && $res->num_rows > 0){
         $target    = number_format((float)$row['price_target'], 4);
         $status    = strtoupper($row['trade_result']);
         $direction = strtoupper($row['trade_direction']) === 'DOWN' ? 'SELL' : 'BUY';
-        $displayTime = $row['updated_at'];
+        $displayTime = $row['signal_evaluation'];
         $ts = strtotime($displayTime);
         $timeIST = date('d M Y H:i:s', strtotime($row['updated_ist'] ?? ''));
 

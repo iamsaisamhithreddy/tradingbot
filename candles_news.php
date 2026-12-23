@@ -572,13 +572,13 @@ foreach ($groupedEvents as $timeKey => $group) {
 
                 // Query for trades resolving up to 30 mins after this exact event time
                 $tradeQuery = "
-                    SELECT o.raw_trade_id, o.pair_name, o.trade_result, o.win_loss_time, o.win_loss_price, p.trade_direction 
+                    SELECT o.raw_trade_id, o.pair_name, o.trade_result, o.signal_evaluation, o.win_loss_price, p.trade_direction 
                     FROM trade_outcome_details o
                     LEFT JOIN prediction_trade_data p ON o.raw_trade_id = p.raw_trade_id
-                    WHERE o.win_loss_time >= ? 
-                      AND o.win_loss_time <= DATE_ADD(?, INTERVAL 30 MINUTE)
+                    WHERE o.signal_evaluation >= ? 
+                      AND o.signal_evaluation <= DATE_ADD(?, INTERVAL 30 MINUTE)
                       AND o.trade_result IN ('win', 'loss')
-                    ORDER BY o.win_loss_time ASC
+                    ORDER BY o.signal_evaluation ASC
                 ";
 
                 if ($tStmt = $conn->prepare($tradeQuery)) {
@@ -592,7 +592,7 @@ foreach ($groupedEvents as $timeKey => $group) {
                             'raw_trade_id' => $tId,
                             'pair_name' => $tPair,
                             'trade_result' => $tResult,
-                            'win_loss_time' => $tTimeStr,
+                            'signal_evaluation' => $tTimeStr,
                             'win_loss_price' => $tPrice,
                             'trade_direction' => $tDirection
                         ];
@@ -605,7 +605,7 @@ foreach ($groupedEvents as $timeKey => $group) {
                             $dirClass = ($direction === 'UP') ? 'dir-up' : 'dir-down';
                             $resColorClass = (strtolower($trade['trade_result']) === 'win') ? 'outcome-win' : 'outcome-loss';
                             
-                            $tTime = new DateTime($trade['win_loss_time']);
+                            $tTime = new DateTime($trade['signal_evaluation']);
                             $tDisplayTime = $tTime->format('H:i:s');
                             
                             echo "

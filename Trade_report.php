@@ -8,6 +8,9 @@
    period-over-period deltas, auto executive summary.
    ============================================================ */
 
+/* Force IST so strtotime() / date() always work in IST regardless of server default */
+date_default_timezone_set('Asia/Kolkata');
+
 session_start();
 
 if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
@@ -1003,6 +1006,13 @@ function shortSession($s){
     return implode('+', $parts);
 }
 
+/* ---- FPDF Latin-1 safe string: convert UTF-8 -> Latin-1 ---- */
+if (!function_exists('fp')) {
+    function fp($s) {
+        return iconv('UTF-8', 'windows-1252//TRANSLIT//IGNORE', (string)$s);
+    }
+}
+
 function classifyResult($result){
     $r = strtolower(trim((string)$result));
     if($r === '') return 'pending';
@@ -1247,16 +1257,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 $sql = "
     SELECT
-        raw_trade_id,
-        pair_name,
-        price_target, trade_result,
-        trade_direction,
-        updated_at,
-        last_alert_time AS last_alert_ist,
-        last_alert_time AS updated_ist
-    FROM prediction_trade_data
-    WHERE last_alert_time BETWEEN '$start' AND '$end'
-    ORDER BY last_alert_time ASC, raw_trade_id ASC
+        tod.raw_trade_id,
+        tod.pair_name,
+        ptd.price_target,
+        tod.trade_result,
+        ptd.trade_direction,
+        tod.signal_evaluation AS updated_at,
+        tod.signal_evaluation AS last_alert_ist,
+        tod.signal_evaluation AS updated_ist,
+        ptd.signal_generation_ist AS signal_gen_time,   /* already IST */
+        tod.signal_evaluation   AS resolution_time
+    FROM trade_outcome_details tod
+    LEFT JOIN prediction_trade_data ptd
+        ON tod.raw_trade_id = ptd.raw_trade_id
+       AND tod.pair_name    = ptd.pair_name
+    WHERE tod.signal_evaluation BETWEEN '$start' AND '$end'
+      AND TIME(tod.signal_evaluation) >= '13:00:00'
+      AND TIME(tod.signal_evaluation) <= '21:30:00'
+    ORDER BY tod.signal_evaluation ASC, tod.raw_trade_id ASC
 ";
 
         $res = $conn->query($sql);
@@ -1267,11 +1285,38 @@ $sql = "
         $prevStart = date('Y-m-d', strtotime($prevEnd.' -'.($spanDays-1).' day'));
         $pStart = $prevStart." 00:00:00"; $pEnd = $prevEnd." 23:59:59";
         $prevSql = "
-    SELECT trade_result, trade_direction
-    FROM prediction_trade_data
-    WHERE last_alert_time BETWEEN '$pStart' AND '$pEnd'
+    SELECT tod.trade_result, ptd.trade_direction
+    FROM trade_outcome_details tod
+    LEFT JOIN prediction_trade_data ptd
+        ON tod.raw_trade_id = ptd.raw_trade_id
+       AND tod.pair_name    = ptd.pair_name
+    WHERE tod.signal_evaluation BETWEEN '$pStart' AND '$pEnd'
+      AND TIME(tod.signal_evaluation) >= '13:00:00'
+      AND TIME(tod.signal_evaluation) <= '21:30:00'
 ";
         $prev = quickAggregate($conn->query($prevSql));
+
+        /* --- Total signals sent in period (from prediction_trade_data) --- */
+        $totalSignalsSentSql = "
+            SELECT COUNT(*) AS cnt
+            FROM prediction_trade_data
+            WHERE signal_generation_ist BETWEEN '$start' AND '$end'
+              AND TIME(signal_generation_ist) >= '13:00:00'
+              AND TIME(signal_generation_ist) <= '21:30:00'
+        ";
+        $tssRes = $conn->query($totalSignalsSentSql);
+        $totalSignalsSent = ($tssRes && ($tssRow=$tssRes->fetch_assoc())) ? (int)$tssRow['cnt'] : 0;
+
+        /* --- Previous period total signals sent --- */
+        $prevTSSsql = "
+            SELECT COUNT(*) AS cnt
+            FROM prediction_trade_data
+            WHERE signal_generation_ist BETWEEN '$pStart' AND '$pEnd'
+              AND TIME(signal_generation_ist) >= '13:00:00'
+              AND TIME(signal_generation_ist) <= '21:30:00'
+        ";
+        $prevTSSres = $conn->query($prevTSSsql);
+        $prevTotalSignalsSent = ($prevTSSres && ($ptssRow=$prevTSSres->fetch_assoc())) ? (int)$ptssRow['cnt'] : 0;
 
         if ($res && $res->num_rows > 0) {
 
@@ -1282,6 +1327,10 @@ $sql = "
 
             $pairCount = array(); $sessionCount = array(); $hourCount = array();
             $pairWL = array(); $sessionWL = array();
+            $sigGenHour  = array();   // signal generation hour => count
+            $resHour     = array();   // resolution hour => count (win/loss separately)
+            $resHourW    = array();
+            $resHourL    = array();
             $pairLifecycle = array();          // pair => [win, loss, pending, nosetup]
             $pairBias = array();               // pair => call/put WL
             $dirWL = array('CALL'=>array('w'=>0,'l'=>0),'PUT'=>array('w'=>0,'l'=>0));
@@ -1307,7 +1356,11 @@ $sql = "
             while($row = $res->fetch_assoc()){
                 $timeIST  = $row['last_alert_ist'];
                 $ts       = strtotime($timeIST);
-                $dir      = ($row['trade_direction']==='UP') ? 'CALL' : 'PUT';
+                // Direction from prediction_trade_data via LEFT JOIN (NULL if no match)
+                $rawDir = strtoupper(trim((string)($row['trade_direction'] ?? '')));
+                if($rawDir === 'UP' || $rawDir === 'CALL') $dir = 'CALL';
+                elseif($rawDir === 'DOWN' || $rawDir === 'PUT') $dir = 'PUT';
+                else $dir = 'UNKNOWN';
                 $sessFull = getForexSession($timeIST);
                 $sess     = shortSession($sessFull);
                 $hour     = date('H', $ts);
@@ -1320,7 +1373,8 @@ $sql = "
                 $rows[] = $row;
 
                 $totalTrades++;
-                if($dir==='CALL') $upCount++; else $downCount++;
+                if($dir==='CALL') $upCount++;
+                elseif($dir==='PUT') $downCount++;
 
                 if($cls==='win') $winCount++;
                 elseif($cls==='loss') $lossCount++;
@@ -1342,8 +1396,22 @@ $sql = "
 
                 $pairLifecycle[$p][$cls]++;
                 $heat[$dow][$hour]['n']++;
+
+                // Signal generation time distribution (from prediction_trade_data)
+                if(!empty($row['signal_gen_time'])){
+                    $sgH = date('H', strtotime($row['signal_gen_time']));
+                    $sigGenHour[$sgH] = (isset($sigGenHour[$sgH])?$sigGenHour[$sgH]:0)+1;
+                }
+                // Resolution time distribution
+                if(!empty($row['resolution_time'])){
+                    $rH = date('H', strtotime($row['resolution_time']));
+                    $resHour[$rH]  = (isset($resHour[$rH])?$resHour[$rH]:0)+1;
+                    if($cls==='win')  $resHourW[$rH] = (isset($resHourW[$rH])?$resHourW[$rH]:0)+1;
+                    if($cls==='loss') $resHourL[$rH] = (isset($resHourL[$rH])?$resHourL[$rH]:0)+1;
+                }
                 $dayStats[$dateOnly]['t']++;
-                if($dir==='CALL') $dayStats[$dateOnly]['u']++; else $dayStats[$dateOnly]['d']++;
+                if($dir==='CALL') $dayStats[$dateOnly]['u']++;
+                elseif($dir==='PUT') $dayStats[$dateOnly]['d']++;
 
                 list($base,$quote) = splitPair($p);
                 foreach(array($base,$quote) as $ccy){
@@ -1358,11 +1426,12 @@ $sql = "
 
                     $pairWL[$p][$k]++;
                     $sessionWL[$sess][$k]++;
-                    $dirWL[$dir][$k]++;
+                    if(isset($dirWL[$dir])) $dirWL[$dir][$k]++;
                     $dayStats[$dateOnly][$k]++;
                     $dowWL[$dow][$k]++;
                     $heat[$dow][$hour][$k]++;
-                    $pairBias[$p][strtolower($dir)][$k]++;
+                    $dirKey2 = strtolower($dir);
+                    if(isset($pairBias[$p][$dirKey2])) $pairBias[$p][$dirKey2][$k]++;
                     foreach(array($base,$quote) as $ccy){
                         if($ccy !== null) $ccyWL[$ccy][$k]++;
                     }
@@ -1410,14 +1479,20 @@ $sql = "
 
             $resolved     = $winCount + $lossCount;
             $winRate      = $resolved>0 ? round(($winCount/$resolved)*100,1) : 0;
-            $executionPct = $totalTrades>0 ? round(($resolved/$totalTrades)*100,1) : 0;
-            $formationPct = $totalTrades>0 ? round((($totalTrades-$notFormedCount)/$totalTrades)*100,1) : 0;
+            // Execution rate = resolved trades / total signals sent (from prediction_trade_data)
+            $execDenom    = $totalSignalsSent > 0 ? $totalSignalsSent : $totalTrades;
+            $executionPct = $execDenom>0 ? round(($resolved/$execDenom)*100,1) : 0;
+            // Formation rate = signals that formed a setup / total signals sent
+            $formationPct = $execDenom>0 ? round((($execDenom-$notFormedCount)/$execDenom)*100,1) : 0;
+            // Open/pending = signals sent but not yet in trade_outcome_details
+            $openCount    = max(0, $totalSignalsSent - $totalTrades);
 
             // Previous-period deltas
             $prevResolved = $prev['win']+$prev['loss'];
             $prevWinRate  = $prevResolved>0 ? ($prev['win']/$prevResolved)*100 : null;
-            $prevExec     = $prev['total']>0 ? ($prevResolved/$prev['total'])*100 : null;
-            $dTotal   = $prev['total']>0 ? ($totalTrades - $prev['total']) : null;
+            $prevExecDenom = $prevTotalSignalsSent > 0 ? $prevTotalSignalsSent : $prev['total'];
+            $prevExec     = $prevExecDenom>0 ? ($prevResolved/$prevExecDenom)*100 : null;
+            $dTotal   = $prevTotalSignalsSent>0 ? ($totalSignalsSent - $prevTotalSignalsSent) : null;
             $dWinRate = ($prevWinRate !== null) ? ($winRate - $prevWinRate) : null;
             $dExec    = ($prevExec !== null) ? ($executionPct - $prevExec) : null;
 
@@ -1594,11 +1669,11 @@ $sql = "
             $pdf->SetX(17);
             $pdf->SetFont('Arial','',8);
             $pdf->SetTextColor(140,162,205);
-            $pdf->Cell(0,5,"Generated ".date('d M Y, H:i')." IST   |   $totalTrades signals   |   ".count($dayStats)." trading days   |   vs $prevStart to $prevEnd",0,1,'L');
+            $pdf->Cell(0,5,"Generated ".date('d M Y, H:i')." IST   |   Source: trade_outcome_details + prediction_trade_data (13:00-21:30 IST)   |   $totalSignalsSent signals sent   |   $totalTrades resolved   |   ".count($dayStats)." trading days",0,1,'L');
 
             // KPI ROW 1 (with deltas)
             $y = 52; $bw = 44; $bh = 22; $gx = 4;
-            $pdf->StatBox(10,             $y,$bw,$bh,'TOTAL SIGNALS', (string)$totalTrades, C_NAVY,  false, $dTotal, '');
+            $pdf->StatBox(10,             $y,$bw,$bh,'TOTAL SIGNALS', (string)$totalSignalsSent, C_NAVY,  false, $dTotal, '');
             $pdf->StatBox(10+($bw+$gx),   $y,$bw,$bh,'WIN RATE (RESOLVED)', $winRate.'%', C_GREEN, false, $dWinRate, 'pp');
             $pdf->StatBox(10+2*($bw+$gx), $y,$bw,$bh,'EXECUTION RATE', $executionPct.'%', C_BLUE,  false, $dExec, 'pp');
             $pdf->StatBox(10+3*($bw+$gx), $y,$bw,$bh,'NET (UNITS STAKED)', sprintf('%+.1fu',$netUnits), $netUnits>=0?C_PURPLE:C_RED);
@@ -1607,7 +1682,7 @@ $sql = "
             $y2 = $y+$bh+4; $bh2 = 16;
             $pdf->StatBox(10,             $y2,$bw,$bh2,'WINS',             (string)$winCount,       C_GREEN, true);
             $pdf->StatBox(10+($bw+$gx),   $y2,$bw,$bh2,'LOSSES',           (string)$lossCount,      C_RED,   true);
-            $pdf->StatBox(10+2*($bw+$gx), $y2,$bw,$bh2,'PENDING',          (string)$pendingCount,   C_AMBER, true);
+            $pdf->StatBox(10+2*($bw+$gx), $y2,$bw,$bh2,'PENDING',          (string)$openCount,      C_AMBER, true);
             $pdf->StatBox(10+3*($bw+$gx), $y2,$bw,$bh2,'SETUP NOT FORMED', (string)$notFormedCount, C_GREY,  true);
 
             $pdf->SetY($y2+$bh2+7);
@@ -1637,7 +1712,7 @@ $sql = "
 
             // Executive summary
             $sumLines = array();
-            $sumLines[] = "$resolved of $totalTrades signals resolved ($executionPct%); $notFormedCount never formed a setup and $pendingCount are still open.";
+            $sumLines[] = "$resolved of $totalSignalsSent signals resolved ($executionPct%); $notFormedCount never formed a setup and $openCount are still open/pending.";
             $sumLines[] = "At a ".round($payout*100)."% payout you need ".round($breakeven*100,1)."% to break even. You are at $winRate%, a margin of ".sprintf('%+.1f',$edgeMargin*100)." percentage points.";
             $sumLines[] = "That works out to ".sprintf('%+.3f',$expPerTrade)." units per trade, ".sprintf('%+.2f',$netUnits)." units net, an ROI of ".sprintf('%+.1f%%',$roiPct)." on capital staked.";
             $sumLines[] = ($ciLoProfitable
@@ -1663,8 +1738,10 @@ $sql = "
             $pdf->SectionTitle('Overview Distribution','Signal direction split and lifecycle outcome of every signal',66);
             $cy = $pdf->GetY() + 24;
 
-            $dirData   = array('CALL'=>$upCount, 'PUT'=>$downCount);
-            $dirColors = array(rgb(C_BLUE), rgb(C_AMBER));
+            $dirData   = array(); $dirColors = array();
+            if($upCount>0)   { $dirData['CALL']=$upCount;   $dirColors[]=rgb(C_BLUE); }
+            if($downCount>0) { $dirData['PUT']=$downCount;  $dirColors[]=rgb(C_PURPLE); }
+            if(!$dirData)    { $dirData['No Data']=1; $dirColors[]=array(210,210,210); }
             $pdf->PieChart(36,$cy,21,$dirData,$dirColors,false);
             $pdf->Legend(64,$cy-6,$dirData,$dirColors,$totalTrades);
             $pdf->SetXY(12,$cy+26);
@@ -1675,12 +1752,12 @@ $sql = "
             $outData = array(); $outColors = array();
             if($winCount>0)      { $outData['Win']=$winCount;             $outColors[]=rgb(C_GREEN); }
             if($lossCount>0)     { $outData['Loss']=$lossCount;           $outColors[]=rgb(C_RED); }
-            if($pendingCount>0)  { $outData['Pending']=$pendingCount;     $outColors[]=rgb(C_AMBER); }
             if($notFormedCount>0){ $outData['No Setup']=$notFormedCount;  $outColors[]=rgb(C_GREY); }
+            if($openCount>0)     { $outData['Pending']=$openCount;        $outColors[]=rgb(C_AMBER); }
             if(!$outData){ $outData['No Data']=1; $outColors[]=array(210,210,210); }
 
-            $pdf->PieChart(134,$cy,21,$outData,$outColors,true,(string)$totalTrades);
-            $pdf->Legend(162,$cy-12,$outData,$outColors,$totalTrades);
+            $pdf->PieChart(134,$cy,21,$outData,$outColors,true,(string)$totalSignalsSent);
+            $pdf->Legend(162,$cy-12,$outData,$outColors,$totalSignalsSent);
             $pdf->SetXY(110,$cy+26);
             $pdf->SetFont('Arial','B',8.5);
             $pdf->SetTextColor(45,52,66);
@@ -1721,6 +1798,49 @@ $sql = "
             $endY = $pdf->ColumnChart(20,$pdf->GetY(),176,38,$hourSeries,C_BLUE);
             $pdf->SetY($endY+4);
 
+            /* --- Signal Generation Time Distribution --- */
+            if(count($sigGenHour) > 0){
+                ksort($sigGenHour);
+                $sgMin = (int)min(array_keys($sigGenHour));
+                $sgMax = (int)max(array_keys($sigGenHour));
+                $sgSeries = array();
+                for($h=$sgMin;$h<=$sgMax;$h++){
+                    $k2 = str_pad($h,2,'0',STR_PAD_LEFT);
+                    $sgSeries[$k2] = isset($sigGenHour[$k2]) ? $sigGenHour[$k2] : 0;
+                }
+                $pdf->SectionTitle('Signal Generation Time (IST)','When alerts are fired - from prediction_trade_data.signal_generation_ist',48);
+                $endY = $pdf->ColumnChart(20,$pdf->GetY(),176,38,$sgSeries,C_TEAL);
+                $pdf->SetY($endY+4);
+            }
+
+            /* --- Resolution Time Distribution (Win vs Loss) --- */
+            if(count($resHour) > 0){
+                ksort($resHour);
+                $rrMin = (int)min(array_keys($resHour));
+                $rrMax = (int)max(array_keys($resHour));
+                $resSeriesW = array(); $resSeriesL = array();
+                for($h=$rrMin;$h<=$rrMax;$h++){
+                    $k2 = str_pad($h,2,'0',STR_PAD_LEFT);
+                    $resSeriesW[$k2] = isset($resHourW[$k2]) ? $resHourW[$k2] : 0;
+                    $resSeriesL[$k2] = isset($resHourL[$k2]) ? $resHourL[$k2] : 0;
+                }
+                $pdf->SectionTitle('Resolution Time by Outcome (IST)','When trades resolve - green=Win, red=Loss',56);
+                // Build stacked WL format for StackedBar
+                $resWLf = array();
+                for($h=$rrMin;$h<=$rrMax;$h++){
+                    $k2 = str_pad($h,2,'0',STR_PAD_LEFT);
+                    $w2 = isset($resHourW[$k2])?$resHourW[$k2]:0;
+                    $l2 = isset($resHourL[$k2])?$resHourL[$k2]:0;
+                    if($w2+$l2>0) $resWLf[$k2.'h'] = array('w'=>$w2,'l'=>$l2,'n'=>$w2+$l2);
+                }
+                if(count($resWLf)){
+                    $endY = $pdf->StackedBar(12,$pdf->GetY(),186,$resWLf,6,3.5,28,4,false,null);
+                    $pdf->SetY($endY+2);
+                    $pdf->InlineLegend(12,$pdf->GetY(), array('Win'=>C_GREEN,'Loss'=>C_RED));
+                    $pdf->SetY($pdf->GetY()+5);
+                }
+            }
+
             /* ===== PAGE 4: PERFORMANCE ===== */
             $pdf->sectionName = 'Performance';
             $pdf->AddPage();
@@ -1736,9 +1856,16 @@ $sql = "
             $endY = $pdf->StackedBar(12,$pdf->GetY(),186,$sessionWLf,7.5,4.5,30,5,true,$breakeven);
             $pdf->SetY($endY+5);
 
-            $pdf->SectionTitle('Win Rate by Direction','',34);
-            $endY = $pdf->StackedBar(12,$pdf->GetY(),186,$dirWL,9,5,30,5,true,$breakeven);
-            $pdf->SetY($endY+5);
+            $dirWLf = array();
+            foreach($dirWL as $dk=>$dv){
+                $tot = $dv['w']+$dv['l'];
+                if($tot>0) $dirWLf[$dk] = array('w'=>$dv['w'],'l'=>$dv['l'],'n'=>$tot);
+            }
+            if(count($dirWLf)){
+                $pdf->SectionTitle('Win Rate by Direction','CALL vs PUT performance', count($dirWLf)*12+6);
+                $endY = $pdf->StackedBar(12,$pdf->GetY(),186,$dirWLf,7.5,4.5,30,5,true,$breakeven);
+                $pdf->SetY($endY+5);
+            }
 
             if(count($pairNetTop)){
                 $pdf->SectionTitle('Net Units by Pair','Actual profit and loss at a '.round($payout*100).'% payout. A pair can win often and still lose money',
@@ -2119,8 +2246,10 @@ $sql = "
                 $pdf->SetFont('Arial','B',8.5);
                 $pdf->Cell($dW[1],7,$s['t'],1,0,'C',true);
                 $pdf->SetFont('Arial','',8.5);
-                $pdf->Cell($dW[2],7,$s['u'],1,0,'C',true);
-                $pdf->Cell($dW[3],7,$s['d'],1,0,'C',true);
+                list($br,$bg,$bb)=rgb(C_BLUE); $pdf->SetTextColor($br,$bg,$bb);
+                $pdf->Cell($dW[2],7,($s['u']>0?$s['u']:'-'),1,0,'C',true);
+                list($pr,$pg,$pb)=rgb(C_PURPLE); $pdf->SetTextColor($pr,$pg,$pb);
+                $pdf->Cell($dW[3],7,($s['d']>0?$s['d']:'-'),1,0,'C',true);
                 list($gr,$gg,$gb) = rgb(C_GREEN);
                 $pdf->SetTextColor($gr,$gg,$gb);
                 $pdf->SetFont('Arial','B',8.5);
@@ -2181,8 +2310,11 @@ $sql = "
             $pdf->SetDrawColor($nr,$ng,$nb);
             $pdf->Cell($dW[0],8,'TOTAL',1,0,'C',true);
             $pdf->Cell($dW[1],8,$totalTrades,1,0,'C',true);
-            $pdf->Cell($dW[2],8,$upCount,1,0,'C',true);
-            $pdf->Cell($dW[3],8,$downCount,1,0,'C',true);
+            list($br,$bg,$bb)=rgb(C_BLUE); $pdf->SetTextColor($br,$bg,$bb);
+            $pdf->Cell($dW[2],8,($upCount>0?$upCount:'-'),1,0,'C',true);
+            list($pr,$pg,$pb)=rgb(C_PURPLE); $pdf->SetTextColor($pr,$pg,$pb);
+            $pdf->Cell($dW[3],8,($downCount>0?$downCount:'-'),1,0,'C',true);
+            $pdf->SetTextColor(25,42,86);
             $pdf->Cell($dW[4],8,$winCount,1,0,'C',true);
             $pdf->Cell($dW[5],8,$lossCount,1,0,'C',true);
             $pdf->Cell($dW[6],8,$pendingCount,1,0,'C',true);
@@ -2562,6 +2694,1008 @@ $pdf->Callout('SIMULTANEOUS SIGNAL INTERPRETATION',$simLines,C_TEAL,240,252,252)
 
 
 
+
+/* =====================================================================
+   NEWS IMPACT SECTION  v3
+   Extends v2 with 8 advanced sub-analyses:
+     1. News + Session combo (impact x session -> WR)
+     2. News + Direction bias (CALL/PUT WR under each impact)
+     3. Time-to-resolution under news (duration buckets)
+     4. News proximity buckets (minutes from event)
+     5. News stacking (1 event vs 2+ simultaneous)
+     6. Specific event performance (ranked table)
+     7. Post-news drift (signals 1-2h after window)
+     8. Wilson CI applied to each news bucket
+   ===================================================================== */
+
+/* ---- FPDF Latin-1 safe string: convert UTF-8 -> Latin-1 ---- */
+if (!function_exists('fp')) {
+    function fp($s) {
+        return iconv('UTF-8', 'windows-1252//TRANSLIT//IGNORE', (string)$s);
+    }
+}
+
+/* ---- helper: extract currency code from event_name ---- */
+if (!function_exists('extractNewsCurrency')) {
+    function extractNewsCurrency($eventName) {
+        $map = [
+            'USD' => ['US ','Fed','FOMC','NFP','CPI','PPI','ISM','Unemployment','Retail Sales',
+                      'Durable','Michigan','Housing','Initial Jobless','Continuing Claims',
+                      'GDP','ADP','Dollar','JOLTS','Beige Book','Core PCE'],
+            'EUR' => ['EUR','ECB','Euro','German','Germany','French','France','Italian',
+                      'Italy','Spanish','Spain','Dutch','EU ','Eurozone','ZEW','PMI Euro',
+                      'Bund','Ifo'],
+            'GBP' => ['GBP','BOE','Bank of England','UK ','British','Sterling','BRC',
+                      'Halifax','Nationwide'],
+            'JPY' => ['JPY','BOJ','Bank of Japan','Japanese','Japan ','Tankan'],
+            'AUD' => ['AUD','RBA','Reserve Bank of Australia','Australian','Australia ',
+                      'ANZ','NAB','Westpac'],
+            'NZD' => ['NZD','RBNZ','Reserve Bank of New Zealand','New Zealand','NZ '],
+            'CAD' => ['CAD','BOC','Bank of Canada','Canadian','Canada ','Ivey','BoC'],
+            'CHF' => ['CHF','SNB','Swiss','Switzerland'],
+            'CNY' => ['CNY','CNH','Chinese','China ','PBOC','NBS'],
+        ];
+        $name = strtoupper($eventName);
+        foreach ($map as $ccy => $keywords) {
+            foreach ($keywords as $kw) {
+                if (strpos($name, strtoupper($kw)) !== false) return $ccy;
+            }
+        }
+        return null;
+    }
+}
+
+/* ---- impact -> window in minutes ---- */
+if (!function_exists('impactWindow')) {
+    function impactWindow($impact) {
+        switch ((int)$impact) {
+            case 1: return 5;
+            case 2: return 15;
+            case 3: return 25;
+            default: return 0;
+        }
+    }
+}
+
+/* ======================================================
+   1. FETCH ALL NEWS IN THE DATE RANGE
+   ====================================================== */
+$newsRows = [];
+$newsSql  = "
+    SELECT event_name, impact, event_time, event_date
+    FROM   economic_events
+    WHERE  event_date BETWEEN '$startDate' AND '$endDate'
+      AND  impact IN (1,2,3)
+    ORDER  BY event_date ASC, event_time ASC
+";
+$newsRes = $conn->query($newsSql);
+while ($nr = $newsRes->fetch_assoc()) {
+    $nr['_ts'] = strtotime($nr['event_time']);
+    if ($nr['_ts'] === false || $nr['_ts'] < 0) {
+        $nr['_ts'] = strtotime($nr['event_date'] . ' ' . $nr['event_time']);
+    }
+    $newsRows[] = $nr;
+}
+
+/* ======================================================
+   2. TAG EVERY RESOLVED TRADE + COLLECT ADVANCED DATA
+   ====================================================== */
+$niOverall  = [];     // [tag][impact] => [w,l]
+$niPair     = [];     // [pair][tag][impact] => [w,l]
+$niSession  = [];     // [impact_label][session] => [w,l]
+$niDir      = [];     // [impact_label][dir] => [w,l]
+$niDuration = [];     // [impact_label][bucket] => [w,l]
+$niProx     = [];     // [prox_bucket] => [w,l]   (for same+both only)
+$niStack    = [];     // ['single'|'multi'] => [w,l]
+$niEvent    = [];     // [event_name] => [w,l,impact]
+$niDrift    = [];     // ['news_drift'|'no_news_drift'] => [w,l]
+
+$tagLabels = [
+    'same'  => 'Same-CCY News',
+    'other' => 'Other-CCY News',
+    'both'  => 'Both-CCY News',
+    'none'  => 'No News',
+];
+
+// Duration bucket thresholds (seconds)
+$durBuckets = [
+    '<30 min'    => [0,     30*60],
+    '30 min-2h'  => [30*60, 2*3600],
+    '2h-6h'      => [2*3600,6*3600],
+    '6h+'        => [6*3600, PHP_INT_MAX],
+];
+
+// Proximity buckets (minutes from event, can be negative = before event)
+$proxBuckets = [
+    '-25 to -15 min' => [-25, -15],
+    '-15 to 0 min'   => [-15,   0],
+    '0 to +15 min'   => [  0,  15],
+    '+15 to +25 min' => [ 15,  25],
+];
+
+// Impact labels for readability
+$impLabel = [
+    'none' => 'No News',
+    1      => 'Low (L1)',
+    2      => 'Med (L2)',
+    3      => 'High (L3)',
+];
+
+foreach ($rows as $row) {
+    $cls = $row['_cls'];
+    if ($cls !== 'win' && $cls !== 'loss') continue;
+
+    $pair     = $row['pair_name'];
+    $alertTs  = $row['_ts'];
+    $alertDt  = date('Y-m-d', $alertTs);
+    $sess     = isset($row['_sess']) ? $row['_sess'] : getForexSession(date('H:i:s', $alertTs));
+    $shortSes = shortSession($sess);
+    $dir      = isset($row['_dir']) ? strtoupper(trim($row['_dir'])) : 'UNKNOWN';
+
+    // Duration: alert time to resolution time
+    $resTs = 0;
+    if (!empty($row['updated_at'])) {
+        $resTs = strtotime($row['updated_at']);
+    }
+    $durSec = ($resTs > 0 && $resTs > $alertTs) ? ($resTs - $alertTs) : 0;
+
+    list($base, $quote) = splitPair($pair);
+    $pairCcys = array_filter([$base, $quote]);
+
+    $matchedSame  = [];  // [impact]
+    $matchedOther = [];  // [impact]
+    $matchedNears = [];  // for proximity: [ts] of same/both events
+    $matchedAllTs = [];  // all matched event timestamps for stacking
+    $matchedNames = [];  // [event_name => impact]
+
+    foreach ($newsRows as $nr) {
+        $evDate = date('Y-m-d', $nr['_ts']);
+        if ($evDate !== $alertDt) continue;
+
+        $win = impactWindow($nr['impact']);
+        if ($win === 0) continue;
+
+        $lo = $nr['_ts'] - $win * 60;
+        $hi = $nr['_ts'] + $win * 60;
+        if ($alertTs < $lo || $alertTs > $hi) continue;
+
+        $newsCcy = extractNewsCurrency($nr['event_name']);
+        $isSame  = ($newsCcy !== null && in_array($newsCcy, $pairCcys));
+
+        if ($isSame) {
+            $matchedSame[] = (int)$nr['impact'];
+        } else {
+            $matchedOther[] = (int)$nr['impact'];
+        }
+        $matchedAllTs[] = $nr['_ts'];
+        $matchedNames[$nr['event_name']] = max(
+            isset($matchedNames[$nr['event_name']]) ? $matchedNames[$nr['event_name']] : 0,
+            (int)$nr['impact']
+        );
+
+        if ($isSame) {
+            $matchedNears[] = $nr['_ts'];  // store for proximity calc
+        }
+    }
+
+    $hasSame  = !empty($matchedSame);
+    $hasOther = !empty($matchedOther);
+
+    if ($hasSame && $hasOther) {
+        $tag    = 'both';
+        $impact = max(array_merge($matchedSame, $matchedOther));
+    } elseif ($hasSame) {
+        $tag    = 'same';
+        $impact = max($matchedSame);
+    } elseif ($hasOther) {
+        $tag    = 'other';
+        $impact = max($matchedOther);
+    } else {
+        $tag    = 'none';
+        $impact = 'none';
+    }
+
+    $k      = ($cls === 'win') ? 'w' : 'l';
+    $impKey = ($impact === 'none') ? 'none' : (int)$impact;
+
+    /* --- basic overall + pair --- */
+    if (!isset($niOverall[$tag][$impKey])) $niOverall[$tag][$impKey] = ['w'=>0,'l'=>0];
+    $niOverall[$tag][$impKey][$k]++;
+    if (!isset($niPair[$pair][$tag][$impKey])) $niPair[$pair][$tag][$impKey] = ['w'=>0,'l'=>0];
+    $niPair[$pair][$tag][$impKey][$k]++;
+
+    /* --- STAT 1: Session combo --- */
+    $impLbl = isset($impLabel[$impKey]) ? $impLabel[$impKey] : (string)$impKey;
+    if (!isset($niSession[$impLbl][$shortSes])) $niSession[$impLbl][$shortSes] = ['w'=>0,'l'=>0];
+    $niSession[$impLbl][$shortSes][$k]++;
+
+    /* --- STAT 2: Direction bias --- */
+    $dirKey = in_array($dir, ['CALL','PUT']) ? $dir : 'OTHER';
+    if (!isset($niDir[$impLbl][$dirKey])) $niDir[$impLbl][$dirKey] = ['w'=>0,'l'=>0];
+    $niDir[$impLbl][$dirKey][$k]++;
+
+    /* --- STAT 3: Duration bucket --- */
+    $durBucket = '6h+';
+    foreach ($durBuckets as $bName => $range) {
+        if ($durSec >= $range[0] && $durSec < $range[1]) { $durBucket = $bName; break; }
+    }
+    if (!isset($niDuration[$impLbl][$durBucket])) $niDuration[$impLbl][$durBucket] = ['w'=>0,'l'=>0];
+    $niDuration[$impLbl][$durBucket][$k]++;
+
+    /* --- STAT 4: News proximity (only for same+both trades) --- */
+    if (($tag === 'same' || $tag === 'both') && !empty($matchedNears)) {
+        // Use closest same-CCY event
+        $closestDiff = PHP_INT_MAX;
+        foreach ($matchedNears as $evTs) {
+            $diff = ($alertTs - $evTs) / 60;  // minutes; negative = before event
+            if (abs($diff) < abs($closestDiff)) $closestDiff = $diff;
+        }
+        $proxKey = null;
+        foreach ($proxBuckets as $pName => $range) {
+            if ($closestDiff >= $range[0] && $closestDiff < $range[1]) { $proxKey = $pName; break; }
+        }
+        if ($proxKey !== null) {
+            if (!isset($niProx[$proxKey])) $niProx[$proxKey] = ['w'=>0,'l'=>0];
+            $niProx[$proxKey][$k]++;
+        }
+    }
+
+    /* --- STAT 5: News stacking --- */
+    if ($tag !== 'none') {
+        $stackKey = (count($matchedAllTs) >= 2) ? 'multi' : 'single';
+        if (!isset($niStack[$stackKey])) $niStack[$stackKey] = ['w'=>0,'l'=>0];
+        $niStack[$stackKey][$k]++;
+    }
+
+    /* --- STAT 6: Specific event performance --- */
+    foreach ($matchedNames as $evName => $evImp) {
+        if (!isset($niEvent[$evName])) $niEvent[$evName] = ['w'=>0,'l'=>0,'impact'=>0];
+        $niEvent[$evName][$k]++;
+        $niEvent[$evName]['impact'] = max($niEvent[$evName]['impact'], $evImp);
+    }
+
+    /* --- STAT 7: Post-news drift ---
+       Tag trades that occur 1-2 hours AFTER any news window ended.
+       A "drift" trade: no news in window, but a news event's window ended
+       within the past 60-120 minutes. */
+    if ($tag === 'none') {
+        $isDrift = false;
+        foreach ($newsRows as $nr) {
+            $win   = impactWindow($nr['impact']);
+            if ($win === 0) continue;
+            $winEnd = $nr['_ts'] + $win * 60;
+            $driftLo = $winEnd + 60 * 60;   // 1 hour after window end
+            $driftHi = $winEnd + 2 * 3600;  // 2 hours after window end
+            if ($alertTs >= $driftLo && $alertTs <= $driftHi) { $isDrift = true; break; }
+        }
+        $driftKey = $isDrift ? 'news_drift' : 'no_news_drift';
+        if (!isset($niDrift[$driftKey])) $niDrift[$driftKey] = ['w'=>0,'l'=>0];
+        $niDrift[$driftKey][$k]++;
+    }
+}
+
+/* ======================================================
+   3. FLAT TABLE ROWS FOR OVERALL STATS
+   ====================================================== */
+$niTableRows = [];
+$tagOrder    = ['none','same','other','both'];
+$impOrder    = ['none',1,2,3];
+
+foreach ($tagOrder as $tag) {
+    if (!isset($niOverall[$tag])) continue;
+    foreach ($impOrder as $imp) {
+        if (!isset($niOverall[$tag][$imp])) continue;
+        $d  = $niOverall[$tag][$imp];
+        $n  = $d['w'] + $d['l'];
+        $wr = $n > 0 ? round($d['w'] / $n * 100, 1) : 0;
+        $wi = wilson($d['w'], $n);
+        $niTableRows[] = [
+            'tag'=>$tag,'impact'=>$imp,'n'=>$n,'w'=>$d['w'],'l'=>$d['l'],
+            'wr'=>$wr,'wilo'=>round($wi['lo']*100,1),'wihi'=>round($wi['hi']*100,1)
+        ];
+    }
+}
+
+/* Per-pair top pairs */
+$niPairTop = array_intersect_key($niPair, $topPairs);
+
+$breakEvenPct = round($breakeven * 100, 1);
+
+/* ======================================================
+   HELPER: render a mini WR bar inline
+   ====================================================== */
+$drawBar = function($pdf, $wr, $barW, $breakEvenPct, $wrColor) {
+    $barH = 3.5;
+    $xBar = $pdf->GetX() + 2;
+    $yBar = $pdf->GetY() + 1.75;
+    list($r2,$g2,$b2) = rgb(C_GREY);
+    $pdf->SetFillColor($r2,$g2,$b2);
+    $pdf->Rect($xBar, $yBar, $barW - 4, $barH, 'F');
+    $beTick = $xBar + ($barW - 4) * ($breakEvenPct / 100);
+    list($r2,$g2,$b2) = rgb(C_NAVY);
+    $pdf->SetDrawColor($r2,$g2,$b2); $pdf->SetLineWidth(0.3);
+    $pdf->Line($beTick, $yBar - 0.4, $beTick, $yBar + $barH + 0.4);
+    $fillW = max(0, min($barW - 4, ($barW - 4) * ($wr / 100)));
+    list($r2,$g2,$b2) = rgb($wrColor);
+    $pdf->SetFillColor($r2,$g2,$b2);
+    $pdf->Rect($xBar, $yBar, $fillW, $barH, 'F');
+};
+
+/* ======================================================
+   SECTION HEADER
+   ====================================================== */
+$pdf->sectionName = 'News Impact';
+$pdf->AddPage();
+$pdf->SetY(22);
+
+$pdf->SectionTitle(
+    fp('News Impact Analysis'),
+    fp('Win rate split by economic news context. Windows (5-min candles): Impact 1=+-5 min, Impact 2=+-15 min, Impact 3=+-25 min.'),
+    0
+);
+
+/* ===========================================================
+   PAGE 1-A: OVERALL TABLE + WILSON CI
+   =========================================================== */
+$pdf->NeedSpace(16);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('Overall Win Rate by News Context (with 95% Wilson CI)'), 0, 1, 'L');
+$pdf->Ln(1);
+
+// Col widths: Context | Impact | N | Win | Loss | WR% | 95% CI | Bar
+$cw   = [42, 20, 12, 12, 12, 17, 28, 35];
+$hdrs = ['Context', 'Impact', 'N', 'Win', 'Loss', 'WR %', '95% CI', 'Win Rate'];
+
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+foreach ($hdrs as $i => $h) {
+    $pdf->Cell($cw[$i], 7, fp($h), 0, 0, 'C', true);
+}
+$pdf->Ln();
+
+$fill = false;
+$rf = 240; $gf = 248; $bf = 255;
+$rw = 255; $gw = 255; $bw = 255;
+
+$impBadge = [
+    'none' => ['color'=>C_GREY,   'txt'=>'--'],
+    1      => ['color'=>C_AMBER,  'txt'=>'* Low'],
+    2      => ['color'=>C_BLUE,   'txt'=>'** Med'],
+    3      => ['color'=>C_RED,    'txt'=>'*** High'],
+];
+
+foreach ($niTableRows as $tr) {
+    $pdf->NeedSpace(8);
+    if ($fill) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fill = !$fill;
+    $wr = $tr['wr'];
+    $wrColor = ($wr >= $breakEvenPct) ? C_GREEN : C_RED;
+
+    // Context
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','B',8); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($cw[0], 7, fp($tagLabels[$tr['tag']]), 'B', 0, 'L', true);
+
+    // Impact badge
+    $bd = isset($impBadge[$tr['impact']]) ? $impBadge[$tr['impact']] : $impBadge['none'];
+    list($r2,$g2,$b2) = rgb($bd['color']);
+    $pdf->SetFillColor($r2,$g2,$b2); $pdf->SetTextColor(255,255,255);
+    $pdf->SetFont('Arial','B',7);
+    $pdf->Cell($cw[1], 7, fp($bd['txt']), 0, 0, 'C', true);
+    if ($fill) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+
+    // N, Win, Loss
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','',8); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($cw[2], 7, $tr['n'], 'B', 0, 'C', true);
+    list($r2,$g2,$b2) = rgb(C_GREEN); $pdf->SetTextColor($r2,$g2,$b2);
+    $pdf->Cell($cw[3], 7, $tr['w'], 'B', 0, 'C', true);
+    list($r2,$g2,$b2) = rgb(C_RED); $pdf->SetTextColor($r2,$g2,$b2);
+    $pdf->Cell($cw[4], 7, $tr['l'], 'B', 0, 'C', true);
+
+    // WR%
+    list($r2,$g2,$b2) = rgb($wrColor);
+    $pdf->SetFont('Arial','B',8); $pdf->SetTextColor($r2,$g2,$b2);
+    $pdf->Cell($cw[5], 7, $wr.'%', 'B', 0, 'C', true);
+
+    // Wilson CI  (STAT 8)
+    list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','',7);
+    $ciStr = ($tr['n'] >= 5) ? $tr['wilo'].'%-'.$tr['wihi'].'%' : 'n<5';
+    $pdf->Cell($cw[6], 7, fp($ciStr), 'B', 0, 'C', true);
+
+    // Mini bar
+    $xSave = $pdf->GetX(); $ySave = $pdf->GetY();
+    $drawBar($pdf, $wr, $cw[7], $breakEvenPct, $wrColor);
+    $pdf->Cell($cw[7], 7, '', 'B', 1, 'C', false);
+}
+$pdf->Ln(3);
+
+/* ---- Comparison callout ---- */
+$baseWR = null; $highSameWR = null;
+foreach ($niTableRows as $tr) {
+    if ($tr['tag'] === 'none')                        $baseWR     = $tr['wr'];
+    if ($tr['tag'] === 'same' && $tr['impact'] === 3) $highSameWR = $tr['wr'];
+}
+if ($baseWR !== null && $highSameWR !== null) {
+    $diff  = round($highSameWR - $baseWR, 1);
+    $sign  = $diff >= 0 ? '+' : '';
+    $note  = fp("No-news baseline: {$baseWR}%  |  Same-CCY Impact-3: {$highSameWR}%  |  Difference: {$sign}{$diff} pp");
+    $pdf->SetFont('Arial','I',8);
+    list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell(0, 5, $note, 0, 1, 'L');
+    $pdf->Ln(2);
+}
+
+/* ===========================================================
+   PAGE 1-B: PER-PAIR TABLE
+   =========================================================== */
+if (!empty($niPairTop)) {
+    $pdf->NeedSpace(16);
+    $pdf->SetFont('Arial','B',9);
+    list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell(0, 6, fp('Per-Pair Win Rate: News vs No-News (Top Pairs)'), 0, 1, 'L');
+    $pdf->Ln(1);
+
+    $pCw  = [26, 22, 20, 20, 20, 22, 20, 18];
+    $pHdr = ['Pair', 'No News', 'Same L1', 'Same L2', 'Same L3', 'Other', 'Both', 'n(res)'];
+
+    $pdf->SetFont('Arial','B',7.5);
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+    foreach ($pHdr as $i => $h) {
+        $pdf->Cell($pCw[$i], 7, fp($h), 0, 0, 'C', true);
+    }
+    $pdf->Ln();
+
+    $wrCell = function($tagData, $tag, $impacts) use ($breakEvenPct) {
+        $w = 0; $l = 0;
+        foreach ((array)$impacts as $imp) {
+            if (isset($tagData[$tag][$imp])) {
+                $w += $tagData[$tag][$imp]['w'];
+                $l += $tagData[$tag][$imp]['l'];
+            }
+        }
+        $n = $w + $l;
+        if ($n === 0) return ['txt' => '--', 'color' => C_GREY];
+        $wr    = round($w / $n * 100, 1);
+        $color = ($wr >= $breakEvenPct) ? C_GREEN : C_RED;
+        return ['txt' => $wr.'%('.$n.')', 'color' => $color];
+    };
+
+    $fill2 = false;
+    foreach ($niPairTop as $pair => $tagData) {
+        $pdf->NeedSpace(8);
+        if ($fill2) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+        $fill2 = !$fill2;
+
+        list($r,$g,$b) = rgb(C_NAVY);
+        $pdf->SetFont('Arial','B',8); $pdf->SetTextColor($r,$g,$b);
+        $pdf->Cell($pCw[0], 7, fp($pair), 'B', 0, 'L', true);
+
+        $cols = [
+            $wrCell($tagData, 'none',  ['none']),
+            $wrCell($tagData, 'same',  [1]),
+            $wrCell($tagData, 'same',  [2]),
+            $wrCell($tagData, 'same',  [3]),
+            $wrCell($tagData, 'other', [1,2,3]),
+            $wrCell($tagData, 'both',  [1,2,3]),
+        ];
+        $pdf->SetFont('Arial','',7.5);
+        foreach ($cols as $i => $col) {
+            list($r2,$g2,$b2) = rgb($col['color']); $pdf->SetTextColor($r2,$g2,$b2);
+            $pdf->Cell($pCw[$i+1], 7, fp($col['txt']), 'B', 0, 'C', true);
+        }
+        $totalRes = isset($pairWL[$pair]) ? ($pairWL[$pair]['w'] + $pairWL[$pair]['l']) : 0;
+        list($r,$g,$b) = rgb(C_GREY);
+        $pdf->SetFont('Arial','',7.5); $pdf->SetTextColor($r,$g,$b);
+        $pdf->Cell($pCw[7], 7, $totalRes, 'B', 1, 'C', true);
+    }
+    $pdf->Ln(4);
+}
+
+/* ===========================================================
+   PAGE 2: ADVANCED STATS  (new page)
+   =========================================================== */
+$pdf->AddPage();
+$pdf->SetY(22);
+$pdf->SectionTitle(
+    fp('News Impact: Advanced Analytics (1 of 2)'),
+    fp('Session combos, direction bias, time-to-resolution, and news proximity analysis.'),
+    0
+);
+
+/* -----------------------------------------------------------
+   STAT 1: News + Session Combo
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('1. News Impact x Session Combo (Win Rate)'), 0, 1, 'L');
+$pdf->SetFont('Arial','I',7.5);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 5, fp('Each cell: WR% (n). Blank = no resolved trades in this combination.'), 0, 1, 'L');
+$pdf->Ln(1);
+
+// Collect all sessions in data
+$allSessions = [];
+foreach ($niSession as $impLbl => $sesMap) {
+    foreach ($sesMap as $ses => $_) { $allSessions[$ses] = true; }
+}
+ksort($allSessions);
+$allSessions = array_keys($allSessions);
+$impLabels   = array_values($impLabel);  // ['No News','Low (L1)','Med (L2)','High (L3)']
+
+$sCw0 = 30;
+$sCwN = count($allSessions) > 0 ? floor((180 - $sCw0) / count($allSessions)) : 30;
+$sCwN = max($sCwN, 20);
+
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+$pdf->Cell($sCw0, 7, fp('Impact'), 0, 0, 'C', true);
+foreach ($allSessions as $ses) {
+    $pdf->Cell($sCwN, 7, fp($ses), 0, 0, 'C', true);
+}
+$pdf->Ln();
+
+$fill3 = false;
+foreach ($impLabels as $impLbl) {
+    $pdf->NeedSpace(7);
+    if ($fill3) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fill3 = !$fill3;
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','B',7.5); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($sCw0, 7, fp($impLbl), 'B', 0, 'L', true);
+    foreach ($allSessions as $ses) {
+        $d = isset($niSession[$impLbl][$ses]) ? $niSession[$impLbl][$ses] : null;
+        if ($d === null || ($d['w'] + $d['l']) === 0) {
+            list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+            $pdf->SetFont('Arial','',7); $pdf->Cell($sCwN, 7, fp('--'), 'B', 0, 'C', true);
+        } else {
+            $n = $d['w'] + $d['l'];
+            $wr = round($d['w'] / $n * 100, 1);
+            $col = ($wr >= $breakEvenPct) ? C_GREEN : C_RED;
+            list($r,$g,$b) = rgb($col); $pdf->SetTextColor($r,$g,$b);
+            $pdf->SetFont('Arial','B',7);
+            $pdf->Cell($sCwN, 7, fp($wr.'%('.$n.')'), 'B', 0, 'C', true);
+        }
+    }
+    $pdf->Ln();
+}
+$pdf->Ln(5);
+
+/* -----------------------------------------------------------
+   STAT 2: News + Direction Bias (CALL / PUT)
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('2. Direction Bias Under News (CALL vs PUT Win Rate)'), 0, 1, 'L');
+$pdf->SetFont('Arial','I',7.5); list($gr,$gg,$gb)=rgb(C_GREY); $pdf->SetTextColor($gr,$gg,$gb);
+$pdf->Cell(0, 5, fp('Direction joined from prediction_trade_data. Trades with no match shown as UNKNOWN.'), 0, 1, 'L');
+$pdf->Ln(1);
+
+$dCw = [30, 28, 28, 28, 28, 28, 30];
+$dHdr = ['Impact', 'CALL WR%', 'CALL n', 'PUT WR%', 'PUT n', 'Best Dir', 'Advantage'];
+
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+foreach ($dHdr as $i => $h) {
+    $pdf->Cell($dCw[$i], 7, fp($h), 0, 0, 'C', true);
+}
+$pdf->Ln();
+
+$fill4 = false;
+foreach ($impLabels as $impLbl) {
+    $pdf->NeedSpace(7);
+    if ($fill4) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fill4 = !$fill4;
+
+    $callD = isset($niDir[$impLbl]['CALL']) ? $niDir[$impLbl]['CALL'] : ['w'=>0,'l'=>0];
+    $putD  = isset($niDir[$impLbl]['PUT'])  ? $niDir[$impLbl]['PUT']  : ['w'=>0,'l'=>0];
+    $cn    = $callD['w'] + $callD['l'];
+    $pn    = $putD['w']  + $putD['l'];
+    $cwr   = $cn > 0 ? round($callD['w'] / $cn * 100, 1) : null;
+    $pwr   = $pn > 0 ? round($putD['w']  / $pn * 100, 1) : null;
+
+    $bestDir = '--'; $adv = '--';
+    if ($cwr !== null && $pwr !== null) {
+        if ($cwr > $pwr) { $bestDir = 'CALL'; $adv = '+'.round($cwr - $pwr, 1).' pp'; }
+        elseif ($pwr > $cwr) { $bestDir = 'PUT'; $adv = '+'.round($pwr - $cwr, 1).' pp'; }
+        else { $bestDir = 'Equal'; $adv = '0 pp'; }
+    }
+
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','B',7.5); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($dCw[0], 7, fp($impLbl), 'B', 0, 'L', true);
+
+    $pdf->SetFont('Arial','',7.5);
+    // CALL WR%
+    if ($cwr !== null) {
+        list($r,$g,$b) = rgb($cwr >= $breakEvenPct ? C_GREEN : C_RED); $pdf->SetTextColor($r,$g,$b);
+        $pdf->Cell($dCw[1], 7, fp($cwr.'%'), 'B', 0, 'C', true);
+    } else {
+        list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+        $pdf->Cell($dCw[1], 7, fp('--'), 'B', 0, 'C', true);
+    }
+    list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($dCw[2], 7, $cn, 'B', 0, 'C', true);
+
+    // PUT WR%
+    if ($pwr !== null) {
+        list($r,$g,$b) = rgb($pwr >= $breakEvenPct ? C_GREEN : C_RED); $pdf->SetTextColor($r,$g,$b);
+        $pdf->Cell($dCw[3], 7, fp($pwr.'%'), 'B', 0, 'C', true);
+    } else {
+        list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+        $pdf->Cell($dCw[3], 7, fp('--'), 'B', 0, 'C', true);
+    }
+    list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($dCw[4], 7, $pn, 'B', 0, 'C', true);
+
+    // Best dir
+    $dirColor = ($bestDir === 'CALL') ? C_BLUE : (($bestDir === 'PUT') ? C_PURPLE : C_GREY);
+    list($r,$g,$b) = rgb($dirColor); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','B',7.5);
+    $pdf->Cell($dCw[5], 7, fp($bestDir), 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','',7.5);
+    $pdf->Cell($dCw[6], 7, fp($adv), 'B', 1, 'C', true);
+}
+$pdf->Ln(5);
+
+/* -----------------------------------------------------------
+   STAT 3: Time-to-Resolution Buckets
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('3. Time-to-Resolution Under News'), 0, 1, 'L');
+$pdf->SetFont('Arial','I',7.5);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 5, fp('Duration from signal alert to resolution (signal_evaluation or updated_at).'), 0, 1, 'L');
+$pdf->Ln(1);
+
+$durKeys   = array_keys($durBuckets);
+$durCw0    = 30;
+$durCwD    = floor((180 - $durCw0) / count($durKeys));
+
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+$pdf->Cell($durCw0, 7, fp('Impact'), 0, 0, 'C', true);
+foreach ($durKeys as $dk) {
+    $pdf->Cell($durCwD, 7, fp($dk), 0, 0, 'C', true);
+}
+$pdf->Ln();
+
+$fill5 = false;
+foreach ($impLabels as $impLbl) {
+    $pdf->NeedSpace(7);
+    if ($fill5) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fill5 = !$fill5;
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','B',7.5); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($durCw0, 7, fp($impLbl), 'B', 0, 'L', true);
+    $pdf->SetFont('Arial','',7.5);
+    foreach ($durKeys as $dk) {
+        $d = isset($niDuration[$impLbl][$dk]) ? $niDuration[$impLbl][$dk] : null;
+        if ($d === null || ($d['w'] + $d['l']) === 0) {
+            list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+            $pdf->Cell($durCwD, 7, fp('--'), 'B', 0, 'C', true);
+        } else {
+            $n  = $d['w'] + $d['l'];
+            $wr = round($d['w'] / $n * 100, 1);
+            $col = ($wr >= $breakEvenPct) ? C_GREEN : C_RED;
+            list($r,$g,$b) = rgb($col); $pdf->SetTextColor($r,$g,$b);
+            $pdf->Cell($durCwD, 7, fp($wr.'%('.$n.')'), 'B', 0, 'C', true);
+        }
+    }
+    $pdf->Ln();
+}
+$pdf->Ln(4);
+$pdf->SetFont('Arial','I',7);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 4, fp('WR%(n) shown per cell. Trades with unknown resolution time counted in 6h+ bucket.'), 0, 1, 'L');
+$pdf->Ln(3);
+
+/* ===========================================================
+   PAGE 3: ADVANCED STATS (2 of 2)
+   =========================================================== */
+$pdf->AddPage();
+$pdf->SetY(22);
+$pdf->SectionTitle(
+    fp('News Impact: Advanced Analytics (2 of 2)'),
+    fp('Proximity buckets, stacking effect, top events, post-news drift.'),
+    0
+);
+
+/* -----------------------------------------------------------
+   STAT 4: News Proximity Buckets
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('4. News Proximity Buckets (Same-CCY trades only)'), 0, 1, 'L');
+$pdf->SetFont('Arial','I',7.5);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 5, fp('Minutes from news event: negative = signal was BEFORE event, positive = AFTER. Closest same-CCY event used.'), 0, 1, 'L');
+$pdf->Ln(1);
+
+$proxOrder = array_keys($proxBuckets);
+$proxCw    = floor(180 / (count($proxOrder) + 1));
+
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+$pdf->Cell($proxCw, 7, fp('Bucket'), 0, 0, 'C', true);
+$pdf->Cell($proxCw, 7, fp('N'), 0, 0, 'C', true);
+$pdf->Cell($proxCw, 7, fp('Win'), 0, 0, 'C', true);
+$pdf->Cell($proxCw, 7, fp('Loss'), 0, 0, 'C', true);
+$pdf->Cell($proxCw, 7, fp('WR %'), 0, 0, 'C', true);
+$pdf->Cell(0,       7, fp('95% CI'), 0, 1, 'C', true);
+
+$fill6 = false;
+foreach ($proxOrder as $pKey) {
+    $d  = isset($niProx[$pKey]) ? $niProx[$pKey] : ['w'=>0,'l'=>0];
+    $n  = $d['w'] + $d['l'];
+    $wr = $n > 0 ? round($d['w'] / $n * 100, 1) : 0;
+    $wi = wilson($d['w'], $n);
+    $col= ($wr >= $breakEvenPct) ? C_GREEN : C_RED;
+
+    $pdf->NeedSpace(7);
+    if ($fill6) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fill6 = !$fill6;
+
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','B',7.5); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($proxCw, 7, fp($pKey), 'B', 0, 'L', true);
+    $pdf->SetFont('Arial','',7.5);
+    $pdf->Cell($proxCw, 7, $n, 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_GREEN); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($proxCw, 7, $d['w'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_RED); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($proxCw, 7, $d['l'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb($col); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','B',7.5);
+    $pdf->Cell($proxCw, 7, $n > 0 ? $wr.'%' : '--', 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','',7);
+    $ciStr = ($n >= 5) ? round($wi['lo']*100,1).'%-'.round($wi['hi']*100,1).'%' : 'n<5';
+    $pdf->Cell(0, 7, fp($ciStr), 'B', 1, 'C', true);
+}
+$pdf->Ln(5);
+
+/* -----------------------------------------------------------
+   STAT 5: News Stacking (1 event vs 2+ simultaneous)
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('5. News Stacking: Single vs Multiple Events in Window'), 0, 1, 'L');
+$pdf->SetFont('Arial','I',7.5);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 5, fp('Trades under news only. Single = 1 event in window. Multi = 2+ events simultaneously.'), 0, 1, 'L');
+$pdf->Ln(1);
+
+$stCw = [50, 25, 20, 20, 25, 35];
+$stHdr = ['Category', 'N', 'Win', 'Loss', 'WR %', '95% CI'];
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+foreach ($stHdr as $i => $h) { $pdf->Cell($stCw[$i], 7, fp($h), 0, 0, 'C', true); }
+$pdf->Ln();
+
+$stacks = [
+    'single' => 'Single Event (1 in window)',
+    'multi'  => 'Multi Event (2+ in window)',
+];
+$fill7 = false;
+foreach ($stacks as $sk => $slabel) {
+    $d  = isset($niStack[$sk]) ? $niStack[$sk] : ['w'=>0,'l'=>0];
+    $n  = $d['w'] + $d['l'];
+    $wr = $n > 0 ? round($d['w'] / $n * 100, 1) : 0;
+    $wi = wilson($d['w'], $n);
+    $col= ($wr >= $breakEvenPct) ? C_GREEN : C_RED;
+
+    $pdf->NeedSpace(7);
+    if ($fill7) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fill7 = !$fill7;
+
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','B',7.5); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($stCw[0], 7, fp($slabel), 'B', 0, 'L', true);
+    $pdf->SetFont('Arial','',7.5);
+    $pdf->Cell($stCw[1], 7, $n, 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_GREEN); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($stCw[2], 7, $d['w'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_RED); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($stCw[3], 7, $d['l'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb($col); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','B',7.5);
+    $pdf->Cell($stCw[4], 7, $n > 0 ? $wr.'%' : '--', 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','',7);
+    $ci = ($n >= 5) ? round($wi['lo']*100,1).'%-'.round($wi['hi']*100,1).'%' : 'n<5';
+    $pdf->Cell($stCw[5], 7, fp($ci), 'B', 1, 'C', true);
+}
+$pdf->Ln(5);
+
+/* -----------------------------------------------------------
+   STAT 6: Specific Event Performance (top 20 ranked by WR)
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('6. Specific Event Performance (Top 20 Events by Trade Count)'), 0, 1, 'L');
+$pdf->SetFont('Arial','I',7.5);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 5, fp('Events where at least 1 resolved trade occurred in its news window.'), 0, 1, 'L');
+$pdf->Ln(1);
+
+// Sort by n desc, take top 20
+uasort($niEvent, function($a, $b) {
+    $na = $a['w'] + $a['l'];
+    $nb = $b['w'] + $b['l'];
+    return $nb - $na;
+});
+$topEvents = array_slice($niEvent, 0, 20, true);
+
+$eCw = [74, 16, 14, 14, 18, 30, 14];
+$eHdr = ['Event Name', 'Imp', 'N', 'W', 'L', 'WR % (CI)', 'Rank'];
+
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+foreach ($eHdr as $i => $h) { $pdf->Cell($eCw[$i], 7, fp($h), 0, 0, 'C', true); }
+$pdf->Ln();
+
+// Re-sort by WR for ranking display (keep top 20 by n, rank by WR within those)
+$evRanked = [];
+foreach ($topEvents as $evName => $d) {
+    $n  = $d['w'] + $d['l'];
+    $wr = $n > 0 ? round($d['w'] / $n * 100, 1) : 0;
+    $wi = wilson($d['w'], $n);
+    $evRanked[] = ['name'=>$evName,'imp'=>$d['impact'],'n'=>$n,'w'=>$d['w'],'l'=>$d['l'],
+                   'wr'=>$wr,'lo'=>round($wi['lo']*100,1),'hi'=>round($wi['hi']*100,1)];
+}
+usort($evRanked, function($a,$b){ return $b['wr'] <=> $a['wr']; });
+
+$fillE = false;
+$rank  = 1;
+foreach ($evRanked as $ev) {
+    $pdf->NeedSpace(7);
+    if ($fillE) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fillE = !$fillE;
+    $col = ($ev['wr'] >= $breakEvenPct) ? C_GREEN : C_RED;
+
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','',7); $pdf->SetTextColor($r,$g,$b);
+    // Truncate long event name
+    $evShort = strlen($ev['name']) > 40 ? substr($ev['name'], 0, 38).'..' : $ev['name'];
+    $pdf->Cell($eCw[0], 7, fp($evShort), 'B', 0, 'L', true);
+
+    // Impact badge
+    $impC = ($ev['imp'] === 3) ? C_RED : (($ev['imp'] === 2) ? C_BLUE : C_AMBER);
+    list($r,$g,$b) = rgb($impC); $pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+    $pdf->SetFont('Arial','B',7);
+    $pdf->Cell($eCw[1], 7, 'L'.$ev['imp'], 0, 0, 'C', true);
+    if ($fillE) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+
+    list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','',7);
+    $pdf->Cell($eCw[2], 7, $ev['n'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_GREEN); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($eCw[3], 7, $ev['w'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_RED); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($eCw[4], 7, $ev['l'], 'B', 0, 'C', true);
+
+    $ciStr = ($ev['n'] >= 5) ? $ev['wr'].'% ('.$ev['lo'].'-'.$ev['hi'].'%)' : $ev['wr'].'% (n<5)';
+    list($r,$g,$b) = rgb($col); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','B',7);
+    $pdf->Cell($eCw[5], 7, fp($ciStr), 'B', 0, 'C', true);
+
+    // Rank badge
+    $rkColor = ($rank <= 3) ? C_GREEN : (($rank >= count($evRanked) - 2) ? C_RED : C_GREY);
+    list($r,$g,$b) = rgb($rkColor); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($eCw[6], 7, '#'.$rank, 'B', 1, 'C', true);
+    $rank++;
+}
+$pdf->Ln(5);
+
+/* -----------------------------------------------------------
+   STAT 7: Post-News Drift
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','B',9);
+list($r,$g,$b) = rgb(C_NAVY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 6, fp('7. Post-News Drift (Signals 1-2 Hours After Any Window Ends)'), 0, 1, 'L');
+$pdf->SetFont('Arial','I',7.5);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$pdf->Cell(0, 5, fp('Among no-news trades: "Drift" = signal occurred 1-2h after a news window closed. Baseline = all other no-news trades.'), 0, 1, 'L');
+$pdf->Ln(1);
+
+$drCw = [55, 25, 20, 20, 25, 35];
+$drHdr = ['Category', 'N', 'Win', 'Loss', 'WR %', '95% CI'];
+
+$pdf->SetFont('Arial','B',7.5);
+list($r,$g,$b) = rgb(C_NAVY);
+$pdf->SetFillColor($r,$g,$b); $pdf->SetTextColor(255,255,255);
+foreach ($drHdr as $i => $h) { $pdf->Cell($drCw[$i], 7, fp($h), 0, 0, 'C', true); }
+$pdf->Ln();
+
+$driftLabels = [
+    'news_drift'    => 'Post-News Drift (1-2h after)',
+    'no_news_drift' => 'No-News Baseline',
+];
+$fillD = false;
+foreach ($driftLabels as $dk => $dlabel) {
+    $d  = isset($niDrift[$dk]) ? $niDrift[$dk] : ['w'=>0,'l'=>0];
+    $n  = $d['w'] + $d['l'];
+    $wr = $n > 0 ? round($d['w'] / $n * 100, 1) : 0;
+    $wi = wilson($d['w'], $n);
+    $col = ($wr >= $breakEvenPct) ? C_GREEN : C_RED;
+
+    $pdf->NeedSpace(7);
+    if ($fillD) { $pdf->SetFillColor($rf,$gf,$bf); } else { $pdf->SetFillColor($rw,$gw,$bw); }
+    $fillD = !$fillD;
+
+    list($r,$g,$b) = rgb(C_NAVY);
+    $pdf->SetFont('Arial','B',7.5); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($drCw[0], 7, fp($dlabel), 'B', 0, 'L', true);
+    $pdf->SetFont('Arial','',7.5);
+    $pdf->Cell($drCw[1], 7, $n, 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_GREEN); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($drCw[2], 7, $d['w'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_RED); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell($drCw[3], 7, $d['l'], 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb($col); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','B',7.5);
+    $pdf->Cell($drCw[4], 7, $n > 0 ? $wr.'%' : '--', 'B', 0, 'C', true);
+    list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->SetFont('Arial','',7);
+    $ci = ($n >= 5) ? round($wi['lo']*100,1).'%-'.round($wi['hi']*100,1).'%' : 'n<5';
+    $pdf->Cell($drCw[5], 7, fp($ci), 'B', 1, 'C', true);
+}
+
+// Drift vs baseline comparison note
+if (isset($niDrift['news_drift']) && isset($niDrift['no_news_drift'])) {
+    $driftN  = $niDrift['news_drift']['w'] + $niDrift['news_drift']['l'];
+    $baseN   = $niDrift['no_news_drift']['w'] + $niDrift['no_news_drift']['l'];
+    $driftWR = $driftN > 0 ? round($niDrift['news_drift']['w'] / $driftN * 100, 1) : 0;
+    $baseWR2 = $baseN  > 0 ? round($niDrift['no_news_drift']['w'] / $baseN * 100, 1) : 0;
+    $diff2   = round($driftWR - $baseWR2, 1);
+    $sign2   = $diff2 >= 0 ? '+' : '';
+    $pdf->Ln(2);
+    $pdf->SetFont('Arial','I',8);
+    list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+    $pdf->Cell(0, 5, fp("Post-news drift vs baseline: {$sign2}{$diff2} pp  ({$driftWR}% vs {$baseWR2}%)"), 0, 1, 'L');
+}
+$pdf->Ln(4);
+
+/* -----------------------------------------------------------
+   Legend / Notes
+   ----------------------------------------------------------- */
+$pdf->NeedSpace(14);
+$pdf->SetFont('Arial','I',7.5);
+list($r,$g,$b) = rgb(C_GREY); $pdf->SetTextColor($r,$g,$b);
+$legTxt = fp(
+    'Notes: 95% Wilson CI shown where n>=5 (reliable). ' .
+    'Proximity = minutes from closest same-CCY event (negative = signal before event, positive = after). ' .
+    'Stacking = 2+ distinct news events from ANY currency active in the same window. ' .
+    'Post-news drift: no-news trades placed 1-2h after any news window ended. ' .
+    'Event ranking: top 20 by trade count, sorted by WR%. ' .
+    'Break-even at '.$breakEvenPct.'%. Green = above break-even, Red = below.'
+);
+$pdf->MultiCell(0, 4.5, $legTxt, 0, 'L');
+
+/* ======================================================
+   END NEWS IMPACT SECTION  v3
+   ====================================================== */
+
 /* ===== YEAR-BY-YEAR PERFORMANCE ===== */
 $pdf->sectionName = 'Year-by-Year';
 $pdf->AddPage();
@@ -2809,14 +3943,15 @@ $pdf->Callout('HOW TO READ WALK-FORWARD RESULTS', $wfLines, C_NAVY);
                 $pdf->SetTextColor(90,98,112);
                 $rv = $dWin+$dLoss;
                 $wr = $rv>0 ? '   |   Win rate '.round($dWin/$rv*100).'%   |   '.sprintf('%+.2f u',$dWin*$payout-$dLoss) : '';
-                $pdf->Cell(0,5,"   Day total $dTot    CALL $dUp    PUT $dDown    W $dWin    L $dLoss".$wr,0,1,'L');
+                $callPutStr = ($dUp+$dDown)>0 ? "   CALL $dUp  PUT $dDown" : '';
+                $pdf->Cell(0,5,"   Day total $dTot    W $dWin    L $dLoss".$wr.$callPutStr,0,1,'L');
                 $pdf->Ln(2.5);
             };
 
             foreach($rows as $row){
                 $rid       = $row['raw_trade_id'];
                 $pair      = $row['pair_name'];
-                $target    = number_format($row['price_target'], 5);
+                $target    = ($row['price_target'] !== null) ? number_format($row['price_target'], 5) : '-';
                 $direction = $row['_dir'];
                 $rawResult = $row['trade_result'];
                 $timeStr   = $row['_time'];
@@ -2851,7 +3986,8 @@ $pdf->Callout('HOW TO READ WALK-FORWARD RESULTS', $wfLines, C_NAVY);
                 }
 
                 $dTot++;
-                if($direction==='CALL') $dUp++; else $dDown++;
+                if($direction==='CALL') $dUp++;
+                elseif($direction==='PUT') $dDown++;
                 if($cls==='win') $dWin++; elseif($cls==='loss') $dLoss++;
 
                 $pdf->SetFont('Arial','',7.5);
@@ -2872,10 +4008,13 @@ $pdf->Callout('HOW TO READ WALK-FORWARD RESULTS', $wfLines, C_NAVY);
                 $pdf->SetFont('Arial','',7.5);
                 $pdf->Cell($pdf->widths[3],6.4,$target,1,0,'C',true);
 
-                if($direction==='CALL'){ list($dr,$dg,$db) = rgb(C_GREEN); } else { list($dr,$dg,$db) = rgb(C_RED); }
+                if($direction==='CALL'){ list($dr,$dg,$db) = rgb(C_GREEN); }
+                elseif($direction==='PUT'){ list($dr,$dg,$db) = rgb(C_RED); }
+                else { list($dr,$dg,$db) = rgb(C_GREY); }
                 $pdf->SetTextColor($dr,$dg,$db);
                 $pdf->SetFont('Arial','B',7.5);
-                $pdf->Cell($pdf->widths[4],6.4,$direction,1,0,'C',true);
+                $dispDir = ($direction === 'UNKNOWN') ? '-' : $direction;
+                $pdf->Cell($pdf->widths[4],6.4,$dispDir,1,0,'C',true);
 
                 $pdf->SetTextColor(45,52,66);
                 $pdf->SetFont('Arial','',7.5);
@@ -2897,7 +4036,7 @@ $pdf->Callout('HOW TO READ WALK-FORWARD RESULTS', $wfLines, C_NAVY);
 
             $pdf->Output('D', "Trade_Report_".$startDate."_to_".$endDate.".pdf");
         } else {
-            echo "No trades found.";
+            echo "No trades found for the selected date range.";
         }
     }
 }

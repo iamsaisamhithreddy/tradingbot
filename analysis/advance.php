@@ -107,9 +107,10 @@ function diffBadge($wr, $baseline) {
     return "<span class='{$cls}'>" . sprintf('%+.1f pp', $d) . "</span>";
 }
 
-function utcToIst($utcDatetime, $offsetMin) {
-    $ts = strtotime($utcDatetime) + $offsetMin * 60;
-    return date('H:i', $ts);
+// signal_generation_ist is already stored in IST ('Y-m-d H:i:s'), so the HH:MM is simply read from the string
+// (no UTC -> IST shift). Name kept so existing call sites keep working.
+function utcToIst($istDatetime, $offsetMin = 0) {
+    return substr((string)$istDatetime, 11, 5);
 }
 
 function slot30(string $hhmm): string {
@@ -147,25 +148,25 @@ function resultTag($result) {
 // ═══════════════════════════════════════════════════════════════
 $s1sql = "SELECT p.raw_trade_id AS id,
                  p.pair_name,
-                 p.last_alert_time,
+                 p.signal_generation_ist,
                  p.trade_result,
-                 t.win_loss_time,
-                 TIMESTAMPDIFF(MINUTE, p.last_alert_time, t.win_loss_time) AS duration_min
+                 t.signal_evaluation,
+                 TIMESTAMPDIFF(MINUTE, p.signal_generation_ist, t.signal_evaluation) AS duration_min
           FROM (
               SELECT p0.* FROM prediction_trade_data p0
               INNER JOIN (
-                  SELECT pair_name, last_alert_time, MIN(raw_trade_id) AS keep_id
+                  SELECT pair_name, signal_generation_ist, MIN(raw_trade_id) AS keep_id
                   FROM prediction_trade_data
                   WHERE trade_result IN ('win','loss')
-                  GROUP BY pair_name, last_alert_time
+                  GROUP BY pair_name, signal_generation_ist
               ) d0 ON p0.raw_trade_id = d0.keep_id
               WHERE p0.trade_result IN ('win','loss')
           ) p
           JOIN trade_outcome_details t ON p.raw_trade_id = t.raw_trade_id
           WHERE p.trade_result IN ('win','loss')
-            AND t.win_loss_time IS NOT NULL
-            AND t.win_loss_time > p.last_alert_time
-          ORDER BY p.last_alert_time DESC";
+            AND t.signal_evaluation IS NOT NULL
+            AND t.signal_evaluation > p.signal_generation_ist
+          ORDER BY p.signal_generation_ist DESC";
 $s1res = $conn->query($s1sql);
 if (!$s1res) die("<b>Section 1 query failed:</b> " . $conn->error);
 $s1rows = array();
@@ -198,7 +199,7 @@ foreach ($s1rows as $r) {
     elseif  ($dur < 60) $bin = '30-60 min';
     else                $bin = '>60 min';
     if ($isWin) $durBins[$bin]['w']++; else $durBins[$bin]['l']++;
-    $ist  = utcToIst($r['last_alert_time'], $IST_OFFSET_MIN);
+    $ist  = utcToIst($r['signal_generation_ist'], $IST_OFFSET_MIN);
     $slot = slot30($ist);
     if (!isset($slotDur[$slot]))
         $slotDur[$slot] = array('win_total'=>0,'win_n'=>0,'loss_total'=>0,'loss_n'=>0,'all_total'=>0,'all_n'=>0);
@@ -217,10 +218,10 @@ ksort($pairDur);
 // ═══════════════════════════════════════════════════════════════
 // SECTION 2 — RE-ENTRY FREQUENCY
 // ═══════════════════════════════════════════════════════════════
-$s2sql = "SELECT raw_trade_id AS id, pair_name, last_alert_time, trade_result
+$s2sql = "SELECT raw_trade_id AS id, pair_name, signal_generation_ist, trade_result
           FROM prediction_trade_data
           WHERE trade_result IN ('win','loss')
-          ORDER BY last_alert_time DESC";
+          ORDER BY signal_generation_ist DESC";
 $s2res = $conn->query($s2sql);
 if (!$s2res) die("<b>Section 2 query failed:</b> " . $conn->error);
 $s2rows = array();
@@ -235,7 +236,7 @@ $lastPairTime = array();
 $s2detail     = array();
 foreach ($s2rows as $r) {
     $pair  = $r['pair_name'];
-    $ts    = strtotime($r['last_alert_time']);
+    $ts    = strtotime($r['signal_generation_ist']);
     $isWin = ($r['trade_result'] === 'win');
     $minsSince = null;
     if (isset($lastPairTime[$pair])) $minsSince = (int)round(($ts - $lastPairTime[$pair]) / 60);
@@ -248,7 +249,7 @@ foreach ($s2rows as $r) {
         }
     }
     if ($isWin) $reentryBinData[$bin]['w']++; else $reentryBinData[$bin]['l']++;
-    $s2detail[] = array('id'=>$r['id'],'pair'=>$pair,'time'=>$r['last_alert_time'],
+    $s2detail[] = array('id'=>$r['id'],'pair'=>$pair,'time'=>$r['signal_generation_ist'],
                         'mins_since'=>$minsSince,'bin'=>$bin,'outcome'=>$isWin?'WIN':'LOSS');
 }
 
@@ -280,16 +281,16 @@ $s3sql = "SELECT p.raw_trade_id AS id, p.pair_name, p.trade_result, p.trade_dire
           FROM (
               SELECT p0.* FROM prediction_trade_data p0
               INNER JOIN (
-                  SELECT pair_name, last_alert_time, MIN(raw_trade_id) AS keep_id
+                  SELECT pair_name, signal_generation_ist, MIN(raw_trade_id) AS keep_id
                   FROM prediction_trade_data
                   WHERE trade_result IN ('win','loss')
-                  GROUP BY pair_name, last_alert_time
+                  GROUP BY pair_name, signal_generation_ist
               ) d0 ON p0.raw_trade_id = d0.keep_id
               WHERE p0.trade_result IN ('win','loss')
           ) p
           JOIN raw_trade_data r ON p.raw_trade_id = r.id
           WHERE p.trade_result IN ('win','loss')
-          ORDER BY p.last_alert_time DESC";
+          ORDER BY p.signal_generation_ist DESC";
 $s3res = $conn->query($s3sql);
 if (!$s3res) die("<b>Section 3 query failed:</b> " . $conn->error);
 $s3rows = array();
@@ -345,7 +346,7 @@ $windowDays  = $ROLLING_DAYS * 86400;
 
 // Pre-compute timestamps to avoid O(n²) strtotime() in inner loop
 $s4timestamps = array();
-foreach ($s4rows as $r4) $s4timestamps[] = strtotime($r4['last_alert_time']);
+foreach ($s4rows as $r4) $s4timestamps[] = strtotime($r4['signal_generation_ist']);
 
 foreach ($s4rows as $i => $r) {
     if ($i % $ROLLING_STEP !== 0) continue;
@@ -359,7 +360,7 @@ foreach ($s4rows as $i => $r) {
     }
     $n = $w + $l;
     if ($n < 10) continue;
-    $rollingData[] = array('date'=>substr($r['last_alert_time'],0,10),'trade'=>$i+1,
+    $rollingData[] = array('date'=>substr($r['signal_generation_ist'],0,10),'trade'=>$i+1,
                            'w'=>$w,'l'=>$l,'n'=>$n,'wr'=>round($w/$n*100,1));
 }
 
@@ -379,26 +380,23 @@ $rangeRolling = round($maxRolling - $minRolling, 1);
 // Main query: join prediction_trade_data + trade_outcome_details + raw_trade_data
 $s5sql = "SELECT p.raw_trade_id AS id,
                  p.pair_name,
-                 p.last_alert_time,
+                 p.signal_generation_ist,
                  p.trade_result,
-                 t.win_loss_time,
-                 r.created_at AS raw_created_at,
-                 UNIX_TIMESTAMP(r.created_at) AS alert_ts_raw
+                 t.signal_evaluation
           FROM (
               SELECT p0.* FROM prediction_trade_data p0
               INNER JOIN (
-                  SELECT pair_name, last_alert_time, MIN(raw_trade_id) AS keep_id
+                  SELECT pair_name, signal_generation_ist, MIN(raw_trade_id) AS keep_id
                   FROM prediction_trade_data
                   WHERE trade_result IN ('win','loss')
-                  GROUP BY pair_name, last_alert_time
+                  GROUP BY pair_name, signal_generation_ist
               ) d0 ON p0.raw_trade_id = d0.keep_id
               WHERE p0.trade_result IN ('win','loss')
           ) p
           JOIN trade_outcome_details t ON p.raw_trade_id = t.raw_trade_id
-          JOIN raw_trade_data r ON p.raw_trade_id = r.id
           WHERE p.trade_result IN ('win','loss')
-            AND t.win_loss_time IS NOT NULL
-          ORDER BY p.last_alert_time ASC";
+            AND t.signal_evaluation IS NOT NULL
+          ORDER BY p.signal_generation_ist ASC";
 
 $s5res = $conn->query($s5sql);
 if (!$s5res) die("<b>Section 5 query failed:</b> " . $conn->error);
@@ -406,7 +404,7 @@ $s5rows = array();
 while ($row = $s5res->fetch_assoc()) $s5rows[] = $row;
 $s5res->free();
 
-// IST timezone for win_loss_time parsing
+// IST timezone for signal_evaluation parsing
 $istTz = new DateTimeZone('Asia/Kolkata');
 $utcTz = new DateTimeZone('UTC');
 
@@ -474,14 +472,13 @@ foreach ($s5rows as $r) {
     $isWin  = ($r['trade_result'] === 'win');
     $result = $r['trade_result'];
 
-    // Alert timestamp: prefer raw_trade_data.created_at, fallback to last_alert_time
-    $alertTs = (int)$r['alert_ts_raw'];
-    if ($alertTs <= 0) $alertTs = strtotime($r['last_alert_time']);
+    // Alert timestamp: signal_generation_ist is an IST wall-clock value -> exact Unix epoch
+    $alertTs = (new DateTime($r['signal_generation_ist'], $istTz))->getTimestamp();
 
-    // win_loss_time is IST in trade_outcome_details
+    // signal_evaluation is IST in trade_outcome_details
     $wltTs = null;
     try {
-        $wltDt = new DateTime($r['win_loss_time'], $istTz);
+        $wltDt = new DateTime($r['signal_evaluation'], $istTz);
         $wltTs = $wltDt->getTimestamp();
     } catch (Exception $e) {
         $wltTs = null;
@@ -490,18 +487,18 @@ foreach ($s5rows as $r) {
     if (!$wltTs || $wltTs <= $alertTs) {
         // Can't compute candle count
         $s5trades[] = array('id'=>$r['id'],'pair'=>$pair,'result'=>$result,
-                            'alert_ist'=>null,'wlt_ist'=>$r['win_loss_time'],
+                            'alert_ist'=>null,'wlt_ist'=>$r['signal_evaluation'],
                             'candle_count'=>null,'csv_found'=>false);
         continue;
     }
 
-    $csvPath = getCsvPath($pair, $r['last_alert_time']);
+    $csvPath = getCsvPath($pair, $r['signal_generation_ist']);
     $cc      = calcCandleCount($csvPath, $alertTs, $wltTs);
 
     // Alert IST display
     $alertIst = date('d M H:i', $alertTs + $IST_OFFSET_MIN * 60);
     // win_loss IST from stored value directly
-    $wltIst   = $r['win_loss_time'];
+    $wltIst   = $r['signal_evaluation'];
 
     $s5trades[] = array(
         'id'          => $r['id'],
@@ -872,8 +869,8 @@ foreach ($buckets as $bkt) {
   <div class="section-body">
 
     <div class="note">
-      Duration = <code>win_loss_time − last_alert_time</code> in minutes.
-      Time slots displayed in <strong>IST (UTC+5:30)</strong>. Only trades with valid <code>win_loss_time</code> after alert are included.
+      Duration = <code>signal_evaluation − signal_generation_ist</code> in minutes.
+      Time slots displayed in <strong>IST (UTC+5:30)</strong>. Only trades with valid <code>signal_evaluation</code> after alert are included.
     </div>
 
     <?php
@@ -1323,7 +1320,7 @@ foreach ($buckets as $bkt) {
     <div class="note">
       Each CSV candle = <strong>5 minutes</strong>.
       <strong>Signal candle</strong> = bar where <code>alert_ts ≥ candle_time &lt; candle_time + 300</code>.
-      <strong>Resolution candle</strong> = same logic with <code>win_loss_time</code> (stored as IST in <code>trade_outcome_details</code>).
+      <strong>Resolution candle</strong> = same logic with <code>signal_evaluation</code> (stored as IST in <code>trade_outcome_details</code>).
       Candle count = resolution_index − signal_index + 1 (inclusive). Only trades with resolved CSV paths counted.
     </div>
 

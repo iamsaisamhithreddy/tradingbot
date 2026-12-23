@@ -208,8 +208,8 @@ if ($_SERVER["REQUEST_METHOD"] === "POST") {
             </table>
 
             <?php 
-                $static_chart_url  = "https://saireddy.site/plot/trail/temp_images/trade_" . urlencode($raw_trade_id) . ".png";
-                $dynamic_chart_url = "https://saireddy.site/plot/trail/trade_router.php?get_chart_image=1&trade_id=" . urlencode($raw_trade_id);
+                $static_chart_url  = "/plot/trail/temp_images/trade_" . urlencode($raw_trade_id) . ".png";
+                $dynamic_chart_url = "/plot/trail/trade_router.php?get_chart_image=1&trade_id=" . urlencode($raw_trade_id);
             ?>
             <div class="full-chart-section">
                 <h3>📈 Trade Chart</h3>

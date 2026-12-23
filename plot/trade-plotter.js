@@ -26,6 +26,7 @@ function updateSelectedCount() {
 // Initialize the selection counter and automated broadcast runner
 document.addEventListener('DOMContentLoaded', () => {
     updateSelectedCount();
+    prefetchVisible();
 
     const urlParams = new URLSearchParams(window.location.search);
 
@@ -60,30 +61,32 @@ async function runAutomatedBroadcast(tradeIds) {
     const overlay = document.getElementById('loading-overlay');
     overlay.style.display = 'flex';
 
-    // Step 1: Generate all GD chart images on the server
-    for (let i = 0; i < tradeIds.length; i++) {
-        const id = tradeIds[i];
-        overlay.innerHTML = `<span style="text-align: center; font-size: 18px; color: #f8fafc; font-family: 'Outfit', sans-serif;">📊 Generating Telegram PDF Report<br><br>Rendering Chart ${i + 1}/${tradeIds.length} (ID #${id})...<br><small style="color: #64748b; font-size: 13px;">Server-side GD rendering in progress</small></span>`;
-
-        // Highlight list item
-        document.querySelectorAll('.trade-item').forEach(el => el.classList.remove('active'));
-        const activeItem = document.getElementById(`trade-${id}`);
-        if (activeItem) {
-            activeItem.classList.add('active');
-            activeItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    // Step 0: download every needed GitHub candle file in parallel (cached on the server afterwards)
+    overlay.innerHTML = `<span style="text-align: center;">Fetching candle data from GitHub (parallel)...</span>`;
+    try {
+        for (let i = 0; i < tradeIds.length; i += 150) {
+            await fetch(`${window.location.pathname}?ajax=1&prefetch=1`, {
+                method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ trade_ids: tradeIds.slice(i, i + 150).join(',') }), credentials: 'same-origin'
+            });
         }
+    } catch (err) { console.error('Prefetch failed (charts will fetch on demand):', err); }
 
+    // Step 1: render the GD chart images on the server, 4 at a time
+    let rendered = 0;
+    const renderOne = async (id) => {
         try {
-            const currentUrl = window.location.pathname;
-            const res = await fetch(`${currentUrl}?ajax=1&trade_id=${id}`, { credentials: 'same-origin' });
+            const res = await fetch(`${window.location.pathname}?ajax=1&trade_id=${id}`, { credentials: 'same-origin' });
             const data = await res.json();
-            if (data.error) {
-                console.error(`Error generating chart for trade #${id}:`, data.error);
-            }
+            if (data.error) console.error(`Error generating chart for trade #${id}:`, data.error);
         } catch (err) {
             console.error(`Error generating chart for trade #${id}:`, err);
         }
-    }
+        rendered++;
+        overlay.innerHTML = `<span style="text-align: center;">Rendering charts ${rendered}/${tradeIds.length}...<br><small style="color: var(--text-secondary)">Server-side GD rendering</small></span>`;
+    };
+    const queue = tradeIds.slice();
+    await Promise.all(Array.from({ length: 4 }, async () => { while (queue.length) await renderOne(queue.shift()); }));
 
     // Step 2: Compile PDF and broadcast
     overlay.innerHTML = `<span style="text-align: center; font-size: 18px; color: #f8fafc; font-family: 'Outfit', sans-serif;">🤖 Compiling Outcomes PDF & Broadcasting...</span>`;
@@ -232,7 +235,9 @@ function filterTrades() {
         const pairText    = (item.querySelector('.trade-pair')?.innerText || '').toUpperCase();
         const itemResult  = (item.dataset.result || '').toLowerCase();
         const matchSearch  = pairText.includes(query);
-        const matchOutcome = (outcomeVal === 'all') || (itemResult === outcomeVal);
+        const itemWinType  = (item.dataset.wintype || '').toLowerCase();
+        const matchOutcome = (outcomeVal === 'all') || (itemResult === outcomeVal) ||
+                             ((outcomeVal === 'direct' || outcomeVal === 'mtg1') && itemResult === 'win' && itemWinType === outcomeVal);
         const shouldShow   = matchSearch && matchOutcome;
         shouldShow ? shown++ : hidden++;
         item.style.setProperty('display', shouldShow ? 'block' : 'none', 'important');
@@ -240,6 +245,24 @@ function filterTrades() {
 
     console.log(`[filterTrades] outcome=${outcomeVal} search="${query}" shown=${shown} hidden=${hidden}`);
     updateSelectedCount();
+    prefetchVisible();
+}
+
+// Warm the server cache: download (in parallel) the GitHub candle files for the visible trades so charts open instantly
+let _prefetchTimer = null;
+function prefetchVisible() {
+    clearTimeout(_prefetchTimer);
+    _prefetchTimer = setTimeout(async () => {
+        const ids = Array.from(document.querySelectorAll('.trade-item'))
+            .filter(i => i.style.display !== 'none').slice(0, 60).map(i => i.id.replace('trade-', ''));
+        if (!ids.length) return;
+        try {
+            await fetch(`${window.location.pathname}?ajax=1&prefetch=1`, {
+                method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ trade_ids: ids.join(',') }), credentials: 'same-origin'
+            });
+        } catch (e) { /* prefetch is only an optimisation */ }
+    }, 400);
 }
 
 // Load trade directly by entering ID input
@@ -300,7 +323,7 @@ function loadTrade(id) {
                 else if (data.tradeResult === 'loss') badgeClass = 'badge-loss';
                 else if (data.tradeResult === 'setup_not_formed') badgeClass = 'badge-setup_not_formed';
 
-                outcomeHtml = `&nbsp;&nbsp;Outcome: <span class="badge ${badgeClass}">${outcomeClean}</span>`;
+                outcomeHtml = `&nbsp;&nbsp;Outcome: <span class="badge ${badgeClass}">${outcomeClean}${(data.tradeResult === 'win' && data.winType) ? ' (' + data.winType + ')' : ''}</span>`;
                 if (data.winLossPrice) {
                     outcomeHtml += `&nbsp;&nbsp;Res. Price: <strong>${parseFloat(data.winLossPrice).toFixed(5)}</strong>`;
                 }

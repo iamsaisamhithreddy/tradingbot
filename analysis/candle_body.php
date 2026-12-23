@@ -48,7 +48,7 @@ function interpBin($bin) {
 // H2-L5       = earlier candles used for ATR proxy
 $sql = "SELECT p.raw_trade_id AS id,
                p.pair_name,
-               p.last_alert_time AS signal_time,
+               p.signal_generation_ist AS signal_time,
                p.trade_result,
                r.O1 AS conf_open,
                r.C1 AS conf_close,
@@ -60,7 +60,7 @@ $sql = "SELECT p.raw_trade_id AS id,
         FROM prediction_trade_data p
         JOIN raw_trade_data r ON p.raw_trade_id = r.id
         WHERE p.trade_result IN ('win', 'loss')
-        ORDER BY p.last_alert_time DESC";
+        ORDER BY p.signal_generation_ist DESC";
 
 $res = $conn->query($sql);
 if (!$res) die("<b>Query failed:</b> " . $conn->error);

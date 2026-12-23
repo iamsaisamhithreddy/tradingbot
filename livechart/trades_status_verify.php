@@ -289,10 +289,13 @@ function loadCandles(string $pair, int $alertTs, int $resolutionStartTs, int $se
     return array_values($candles);
 }
 
-function parseUtcDbTimestamp(string $value): int {
-    $dt = DateTime::createFromFormat('!Y-m-d H:i:s', trim($value), new DateTimeZone('UTC'));
+// signal_generation_ist is stored as IST (Asia/Kolkata wall clock) -> parse it AS IST.
+// (Reading it as UTC would shift every alert by +5:30 and make this script DELETE valid alerts as "outside 12:30-21:30".)
+function parseIstDbTimestamp(string $value): int {
+    $tz = new DateTimeZone('Asia/Kolkata');
+    $dt = DateTime::createFromFormat('!Y-m-d H:i:s', trim($value), $tz);
     if (!$dt) {
-        $dt = new DateTime(trim($value), new DateTimeZone('UTC'));
+        $dt = new DateTime(trim($value), $tz);
     }
     return $dt->getTimestamp();
 }
@@ -317,9 +320,9 @@ $fromDate = new DateTime($start . ' 00:00:00', $IST);
 $toDate = new DateTime($end . ' 23:59:59', $IST);
 if ($fromDate > $toDate) die("Start date must be before end date.\n");
 
-// Convert requested IST date range to a broad UTC range, then enforce exact IST windows in PHP.
-$fromSql = (clone $fromDate)->setTimezone($UTC)->format('Y-m-d H:i:s');
-$toSql = (clone $toDate)->setTimezone($UTC)->format('Y-m-d H:i:s');
+// signal_generation_ist is stored in IST, so the requested IST date range is used directly.
+$fromSql = $fromDate->format('Y-m-d H:i:s');
+$toSql = $toDate->format('Y-m-d H:i:s');
 
 $lastId = 0;
 $total = 0;
@@ -330,11 +333,11 @@ $missing = 0;
 $skippedDirection = 0;
 
 while (true) {
-    $sql = "SELECT raw_trade_id, pair_name, price_target, trade_direction, last_alert_time, trade_result
+    $sql = "SELECT raw_trade_id, pair_name, price_target, trade_direction, signal_generation_ist, trade_result
             FROM prediction_trade_data
             WHERE raw_trade_id > ?
-              AND last_alert_time >= ?
-              AND last_alert_time <= ?
+              AND signal_generation_ist >= ?
+              AND signal_generation_ist <= ?
             ORDER BY raw_trade_id ASC
             LIMIT {$BATCH_SIZE}";
 
@@ -351,7 +354,7 @@ while (true) {
             'pair_name' => (string)$pair,
             'price_target' => (float)$target,
             'trade_direction' => strtoupper(trim((string)$direction)),
-            'last_alert_time' => (string)$lastAlert,
+            'signal_generation_ist' => (string)$lastAlert,
             'trade_result' => (string)$oldResult
         ];
     }
@@ -363,7 +366,7 @@ while (true) {
         $lastId = $trade['raw_trade_id'];
         $total++;
 
-        $alertTs = parseUtcDbTimestamp($trade['last_alert_time']);
+        $alertTs = parseIstDbTimestamp($trade['signal_generation_ist']);
         [$alertIst, $resolutionStartIst, $sessionEndIst] = istDateTimes($alertTs, $IST);
         $alertClock = $alertIst->format('H:i:s');
 

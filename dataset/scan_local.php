@@ -84,21 +84,32 @@ $csvFolders = [
 // =====================================================
 function findCSVFile(string $symbol, array $folders): ?string
 {
+    global $timezoneName;
+
     $symbol = str_replace('/', '', trim($symbol));
 
-    $possibleNames = [
-        "FX_{$symbol}.csv",
-        "{$symbol}.csv",
-    ];
+    // Use configured timezone for "today" — critical if server clock ≠ IST
+    $tz    = new DateTimeZone($timezoneName ?? 'Asia/Kolkata');
+    $today = (new DateTime('now', $tz))->format('Y-m-d');
 
     foreach ($folders as $folder) {
-        foreach ($possibleNames as $filename) {
-            $filePath = rtrim($folder, DIRECTORY_SEPARATOR)
-                . DIRECTORY_SEPARATOR
-                . $filename;
+        $base = rtrim($folder, DIRECTORY_SEPARATOR);
 
-            if (is_file($filePath) && is_readable($filePath)) {
-                return $filePath;
+        // PRIMARY: date-named file inside per-pair subdirectory
+        // e.g. dataset/dataset/AUDCAD/FX_AUDCAD-2026-09-15.csv
+        $dated = $base
+            . DIRECTORY_SEPARATOR . $symbol
+            . DIRECTORY_SEPARATOR . "FX_{$symbol}-{$today}.csv";
+
+        if (is_file($dated) && is_readable($dated)) {
+            return $dated;
+        }
+
+        // FALLBACK: flat single-file layout (old format, just in case)
+        foreach (["FX_{$symbol}.csv", "{$symbol}.csv"] as $name) {
+            $flat = $base . DIRECTORY_SEPARATOR . $name;
+            if (is_file($flat) && is_readable($flat)) {
+                return $flat;
             }
         }
     }

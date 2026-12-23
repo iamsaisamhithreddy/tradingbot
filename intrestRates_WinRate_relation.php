@@ -89,16 +89,16 @@ while ($row = $rRes->fetch_assoc()) {
 // ── Pull ALL trades with outcomes ────────────────────────────────────────────
 $trades = array();
 $tRes = $conn->query(
-    "SELECT p.raw_trade_id, p.pair_name, o.trade_result, o.win_loss_time
+    "SELECT p.raw_trade_id, p.pair_name, o.trade_result, o.signal_evaluation
      FROM prediction_trade_data p
      INNER JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
-     WHERE o.trade_result IN ('win','loss') AND o.win_loss_time IS NOT NULL
-     ORDER BY o.win_loss_time ASC"
+     WHERE o.trade_result IN ('win','loss') AND o.signal_evaluation IS NOT NULL
+     ORDER BY o.signal_evaluation ASC"
 );
 if (!$tRes) die('Query error (trades): ' . $conn->error);
 
 while ($row = $tRes->fetch_assoc()) {
-    $dt   = new DateTime($row['win_loss_time'], $istTZ);
+    $dt   = new DateTime($row['signal_evaluation'], $istTZ);
     $pair = strtoupper($row['pair_name']);
     $trades[] = array(
         'id'     => (int)$row['raw_trade_id'],
@@ -111,7 +111,7 @@ while ($row = $tRes->fetch_assoc()) {
         'ts'     => $dt->getTimestamp(),
         'dow'    => (int)$dt->format('N'),
         'dow_name' => $dt->format('D'),
-        'wlt_full' => $row['win_loss_time'],
+        'wlt_full' => $row['signal_evaluation'],
     );
 }
 
@@ -168,9 +168,9 @@ function wrCell($s, $min = 5) {
 // ════════════════════════════════════════════════════════════════════════════
 // SECTION A: –1d / 0d / +1d per central bank
 // For each rate event date, bucket trades into:
-//   pre1  = trades whose win_loss_time date = rate_date – 1 day
-//   event = trades whose win_loss_time date = rate_date
-//   post1 = trades whose win_loss_time date = rate_date + 1 day
+//   pre1  = trades whose signal_evaluation date = rate_date – 1 day
+//   event = trades whose signal_evaluation date = rate_date
+//   post1 = trades whose signal_evaluation date = rate_date + 1 day
 // ════════════════════════════════════════════════════════════════════════════
 
 // Build lookup: date => list of trades
@@ -883,7 +883,7 @@ foreach ($summaryRows as $row) {
 
 <div class="note" style="margin-top:12px">
     <sup>*</sup> &lt;5 trades = directional only &nbsp;|&nbsp;
-    win_loss_time IST used for all resolution timestamps &nbsp;|&nbsp;
+    signal_evaluation IST used for all resolution timestamps &nbsp;|&nbsp;
     News proximity uses impact 2–3 events only
 </div>
 

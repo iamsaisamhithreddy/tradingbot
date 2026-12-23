@@ -5,7 +5,8 @@ error_reporting(E_ALL);
 
 require 'db.php';
 
-$sql = "SELECT * FROM prediction_trade_data ORDER BY raw_trade_id DESC";
+// latest 500 only: an unbounded SELECT * renders every row (tens of thousands after a full backfill)
+$sql = "SELECT * FROM prediction_trade_data ORDER BY raw_trade_id DESC LIMIT 500";
 $result = $conn->query($sql);
 ?>
 
@@ -52,8 +53,8 @@ $result = $conn->query($sql);
             <th>Price Target</th>
             <th>Direction</th>
             <th>Status</th>
-            <th>Last Alert Time</th>
-            <th>Updated At</th>
+            <th>Signal Generation (IST)</th>
+            <th>Signal Evaluation (IST)</th>
         </tr>
     </thead>
     <tbody>
@@ -66,7 +67,8 @@ $result = $conn->query($sql);
             echo "<td>" . htmlspecialchars($row['price_target']) . "</td>";
             echo "<td>" . htmlspecialchars($row['trade_direction']) . "</td>";
             echo "<td>" . ($row['sent_status'] == 1 ? '✅ Sent' : '⏳ Pending') . "</td>";
-            echo "<td>" . htmlspecialchars($row['updated_at']) . "</td>";
+            echo "<td>" . htmlspecialchars((string)$row['signal_generation_ist']) . "</td>";
+            echo "<td>" . htmlspecialchars((string)$row['signal_evaluation']) . "</td>";
             echo "</tr>";
         }
     } else {

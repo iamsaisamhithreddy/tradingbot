@@ -146,11 +146,11 @@ foreach ($eventsByDate as $date => $evs) {
 // ── FETCH TRADES ──────────────────────────────────────────────────────────────
 $tSql = "SELECT raw_trade_id AS id,
                 pair_name,
-                last_alert_time AS signal_time,
+                signal_generation_ist AS signal_time,
                 trade_result
          FROM prediction_trade_data
          WHERE trade_result IN ('win', 'loss')
-         ORDER BY last_alert_time ASC";
+         ORDER BY signal_generation_ist ASC";
 
 $tRes = $conn->query($tSql);
 if (!$tRes) die("<b>Trade query failed:</b> " . $conn->error);
@@ -312,7 +312,7 @@ $regThresh = array(
 
 <div class="note">
   <strong>Volatility proxy:</strong> count of impact-<?= $MIN_IMPACT ?>+ events in <code>economic_events</code>
-  on the same calendar date (UTC) as the trade.<br>
+  on the same calendar date (IST) as the trade.<br>
   <strong>Proximity:</strong> minutes from signal time to nearest high-impact event.<br>
   <strong>Pair-relevant</strong> proximity matches event names by currency keyword
   (e.g. AUDCAD → looks for "AUD", "RBA", "CAD", "BOC" etc in event_name).

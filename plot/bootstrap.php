@@ -127,7 +127,8 @@ CREATE TABLE IF NOT EXISTS trade_outcome_details (
   raw_trade_id INT(11) NOT NULL,
   pair_name VARCHAR(20) DEFAULT NULL,
   trade_result VARCHAR(20) DEFAULT NULL,
-  win_loss_time DATETIME DEFAULT NULL,
+  win_type VARCHAR(10) DEFAULT NULL,
+  signal_evaluation DATETIME DEFAULT NULL,
   win_loss_price DECIMAL(10,5) DEFAULT NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (raw_trade_id)

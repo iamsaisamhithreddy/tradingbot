@@ -17,6 +17,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // 2. DECODE
     $payload = json_decode(file_get_contents($tempJsonPath), true);
 
+    // =========================================================
+    // DEBUG LOG — writes to add_debug.log (same folder as add.php)
+    // Tail it on server: tail -f add_debug.log
+    // Remove once data confirmed working
+    // =========================================================
+    $debugLog = __DIR__ . '/add_debug.log';
+    $debugIST = new DateTimeZone('Asia/Kolkata');
+    $debugNow = (new DateTime('now', $debugIST))->format('Y-m-d H:i:s');
+
+    $decodedForDebug = json_decode($input, true);
+    if (!$decodedForDebug || !isset($decodedForDebug['data'])) {
+        $preview = substr($input, 0, 400);
+        file_put_contents($debugLog,
+            "[{$debugNow} IST] ❌ BAD/EMPTY PAYLOAD\nRaw (first 400 chars): {$preview}\n\n",
+            FILE_APPEND);
+    } else {
+        $rows     = $decodedForDebug['data'];
+        $count    = count($rows);
+        $pairs    = array_unique(array_column($rows, 'instrument'));
+        sort($pairs);
+        $first    = $rows[0];
+        $last     = $rows[$count - 1];
+        $line  = "[{$debugNow} IST] ✅ {$count} candles | " . count($pairs) . " pairs: " . implode(', ', $pairs) . "\n";
+        $line .= "  First → {$first['instrument']} ts={$first['timestamp']} O={$first['open']} H={$first['high']} L={$first['low']} C={$first['close']}\n";
+        $line .= "  Last  → {$last['instrument']}  ts={$last['timestamp']} O={$last['open']} H={$last['high']} L={$last['low']} C={$last['close']}\n\n";
+        file_put_contents($debugLog, $line, FILE_APPEND);
+    }
+    // =========================================================
+
     if (!$payload || !isset($payload['data'])) {
         if (file_exists($tempJsonPath)) unlink($tempJsonPath);
         http_response_code(400);
@@ -34,8 +63,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         return $dt->format('Y-m-d');
     }
 
-    $cutoffEarlier = strtotime('2025-06-23 00:00:00');
-    $cutoffNew     = strtotime('2026-03-01 00:00:00');
+    // Only one cutoff now — before Jun 23 2025 goes to archive, everything else to /dataset
+    $cutoffEarlier = strtotime('2026-11-01 00:00:00');
 
     // 3. GROUP BY: base_folder / instrument / IST_date
     //    Key: [folder][instrument][date] => [ rows ]
@@ -46,15 +75,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $ts         = (int)$row['timestamp'];
 
         if ($ts < $cutoffEarlier) {
-                // Everything before 2025-06-23
-                $base_folder = __DIR__ . '/BEFORE-JUN-2025';
-            } elseif ($ts < $cutoffNew) {
-                // 2025-06-23 through 2026-02-28
-                $base_folder = __DIR__ . '/JUN-2025 TO FEB-2026';
-            } else {
-                // 2026-03-01 onward
-                $base_folder = __DIR__ . '/dataset';
-            }
+            // Before 2025-06-23 → archived bucket
+            $base_folder = __DIR__ . '/BEFORE-JUN-2025';
+        } else {
+            // 2025-06-23 onward (Jun–Feb AND Mar 2026+) → live dataset
+            $base_folder = __DIR__ . '/dataset';
+        }
 
         $ist_date = getISTDate($ts, $IST); // e.g. "2025-06-15"
 
@@ -247,14 +273,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $totalC     = count($combined);
 
                 // Recalculate alerts for day_candles that could be affected by new rows
-                // Start from max(offset, offset + count(day_candles) - count(new_rows) - 20)
-                // but always stay within day range
-                $newRowCount   = count($new_rows);
-                $startInDay    = max(0, count($day_candles) - $newRowCount - 20);
+                $newRowCount     = count($new_rows);
+                $startInDay      = max(0, count($day_candles) - $newRowCount - 20);
                 $startInCombined = $offset + $startInDay;
 
                 for ($i = $startInCombined; $i < $totalC; $i++) {
-                    // Only recalculate if we have enough lookback
                     if ($i >= 7) {
                         $combined[$i]['alert'] = detectStreakPattern($combined, $i);
                     }

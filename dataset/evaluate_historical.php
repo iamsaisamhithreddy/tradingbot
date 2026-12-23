@@ -3,7 +3,7 @@
 // HISTORICAL BULK EVALUATOR — v2
 //
 // Changes from v1:
-//   • Signal timestamp: last_alert_time (IST) instead of created_at
+//   • Signal timestamp: signal_generation_ist (IST) instead of created_at
 //   • Target: full 5-branch decision tree instead of flat O3
 //   • Signal time gate: 12:30:00–21:30:00 IST (no DB write if outside)
 //   • Same-day resolution validation (≤ 21:30 IST, same IST date)
@@ -36,6 +36,11 @@ require_once __DIR__ . '/../db.php';
 $IST = new DateTimeZone('Asia/Kolkata');
 $UTC = new DateTimeZone('UTC');
 
+// Always initialize this before ANY report/evaluation path.
+// Prevents undefined-variable notices when a request takes a path
+// that executes before the bulk news-loading section.
+$newsEvents = [];
+
 // -------------------------------------------------------
 // CONFIG
 // -------------------------------------------------------
@@ -65,7 +70,7 @@ function istSecondsOfDay(DateTime $dt): int
 
 // -------------------------------------------------------
 // CSV PATH ROUTER — UNCHANGED from original
-// last_alert_time is stored as IST (YYYY-MM-DD HH:MM:SS)
+// signal_generation_ist is stored as IST (YYYY-MM-DD HH:MM:SS)
 // -------------------------------------------------------
 function getHistoricalCsvPath(string $pair, string $lastAlertTimeIST): string
 {
@@ -278,7 +283,7 @@ function evaluatePatternTrade($candles, $direction, $targetPrice, $alertTimestam
 //                    'DOWN'→ BUY  spec (C1/C2/C3 bearish, C4/C5 bullish pullback)
 //                            target is ABOVE current price
 //
-//   $signalTimestamp : unix timestamp derived from last_alert_time (IST string → getTimestamp())
+//   $signalTimestamp : unix timestamp derived from signal_generation_ist (IST string → getTimestamp())
 //
 //   $newsEvents    : array of ['impact'=>int, 'time'=>int(unix)]
 //                    event_date+event_time combined and stored as IST unix timestamps
@@ -300,7 +305,7 @@ function calculateTarget(
     array  $setupCandles,
     string $direction,
     int    $signalTimestamp,
-    array  $newsEvents
+    array  $newsEvents = []
 ): array {
     $meta = [
         'valid'             => false,
@@ -468,6 +473,287 @@ function calculateTarget(
     }
 
     return $meta;
+}
+
+
+// -------------------------------------------------------
+// VISUAL VERIFICATION — plot one historical setup
+// Open with ?plot_id=RAW_TRADE_ID
+// No database writes.
+// -------------------------------------------------------
+if (isset($_GET['plot_id']) && ctype_digit((string)$_GET['plot_id'])) {
+    $plotId = (int)$_GET['plot_id'];
+
+    $stmt = $conn->prepare("
+        SELECT p.raw_trade_id, p.pair_name, p.price_target AS stored_target,
+               p.trade_direction, p.signal_generation_ist,
+               r.O1,r.H1,r.L1,r.C1,
+               r.O2,r.H2,r.L2,r.C2,
+               r.O3,r.H3,r.L3,r.C3,
+               r.O4,r.H4,r.L4,r.C4,
+               r.O5,r.H5,r.L5,r.C5
+        FROM prediction_trade_data p
+        INNER JOIN raw_trade_data r ON p.raw_trade_id = r.id
+        WHERE p.raw_trade_id = ?
+        LIMIT 1
+    ");
+    $stmt->bind_param('i', $plotId);
+    $stmt->execute();
+    $plotTrade = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$plotTrade) {
+        http_response_code(404);
+        echo '<h2>Trade not found</h2>';
+        exit;
+    }
+
+    $plotPair       = $plotTrade['pair_name'];
+    $plotDirection  = $plotTrade['trade_direction'];
+    $plotAlertIST   = $plotTrade['signal_generation_ist'];
+    $plotSignalDt   = new DateTime($plotAlertIST, $IST);
+    $plotSignalTs   = $plotSignalDt->getTimestamp();
+    $plotDateIST    = $plotSignalDt->format('Y-m-d');
+    $plotSessionEnd = new DateTime($plotDateIST . ' 21:30:00', $IST);
+    $plotSessionEndTs = $plotSessionEnd->getTimestamp();
+
+    $plotSetup = [
+        ['O'=>(float)$plotTrade['O1'],'H'=>(float)$plotTrade['H1'],'L'=>(float)$plotTrade['L1'],'C'=>(float)$plotTrade['C1']],
+        ['O'=>(float)$plotTrade['O2'],'H'=>(float)$plotTrade['H2'],'L'=>(float)$plotTrade['L2'],'C'=>(float)$plotTrade['C2']],
+        ['O'=>(float)$plotTrade['O3'],'H'=>(float)$plotTrade['H3'],'L'=>(float)$plotTrade['L3'],'C'=>(float)$plotTrade['C3']],
+        ['O'=>(float)$plotTrade['O4'],'H'=>(float)$plotTrade['H4'],'L'=>(float)$plotTrade['L4'],'C'=>(float)$plotTrade['C4']],
+        ['O'=>(float)$plotTrade['O5'],'H'=>(float)$plotTrade['H5'],'L'=>(float)$plotTrade['L5'],'C'=>(float)$plotTrade['C5']],
+    ];
+
+    // Load news for this IST date. News timestamps are converted to Unix
+    // from their IST date/time, just like the bulk evaluator.
+    $plotNews = [];
+    $safeDate = $conn->real_escape_string($plotDateIST);
+    $nr = $conn->query("
+        SELECT impact,event_date,event_time
+        FROM economic_events
+        WHERE event_date = '{$safeDate}'
+    ");
+    if ($nr) {
+        while ($n = $nr->fetch_assoc()) {
+            $raw = trim($n['event_time']);
+            $tsText = (strlen($raw) <= 8) ? $n['event_date'].' '.$raw : $raw;
+            try {
+                $nd = new DateTime($tsText, $IST);
+                $plotNews[] = ['impact'=>(int)$n['impact'], 'time'=>$nd->getTimestamp()];
+            } catch (Exception $e) {}
+        }
+        $nr->free();
+    }
+
+    $plotMeta = calculateTarget($plotSetup, $plotDirection, $plotSignalTs, $plotNews);
+    $plotTarget = $plotMeta['final_target'];
+
+    $plotCsv = getHistoricalCsvPath($plotPair, $plotAlertIST);
+    $plotCandles = fetchHistoricalCandles($plotCsv, $plotSignalTs, $plotSessionEndTs);
+
+    $plotAlertIndex = -1;
+    foreach ($plotCandles as $pi => $pc) {
+        if ($plotSignalTs >= $pc['time'] && $plotSignalTs < ($pc['time'] + 300)) {
+            $plotAlertIndex = $pi;
+            break;
+        }
+    }
+
+    $plotC3Mid = $plotMeta['c3_midpoint'];
+    $plotMidTouched = false;
+    if ($plotC3Mid !== null) {
+        if ($plotDirection === 'UP') {
+            $plotMidTouched = ($plotSetup[3]['H'] >= $plotC3Mid || $plotSetup[4]['H'] >= $plotC3Mid);
+        } else {
+            $plotMidTouched = ($plotSetup[3]['L'] <= $plotC3Mid || $plotSetup[4]['L'] <= $plotC3Mid);
+        }
+    }
+
+    // Checks from the written setup description, shown for manual verification.
+    $oppositeOk = false;
+    $openNotTouched = false;
+    if ($plotDirection === 'UP') {
+        $oppositeOk = ($plotSetup[3]['C'] < $plotSetup[3]['O'] && $plotSetup[4]['C'] < $plotSetup[4]['O']);
+        $openNotTouched = ($plotSetup[3]['L'] > $plotSetup[2]['O'] && $plotSetup[4]['L'] > $plotSetup[2]['O']);
+    } elseif ($plotDirection === 'DOWN') {
+        $oppositeOk = ($plotSetup[3]['C'] > $plotSetup[3]['O'] && $plotSetup[4]['C'] > $plotSetup[4]['O']);
+        $openNotTouched = ($plotSetup[3]['H'] < $plotSetup[2]['O'] && $plotSetup[4]['H'] < $plotSetup[2]['O']);
+    }
+
+    // Is there a fourth same-colour candle immediately before C1?
+    $fourthStreak = null;
+    if ($plotAlertIndex >= 5) {
+        $prev = $plotCandles[$plotAlertIndex - 5];
+        if ($plotDirection === 'UP') {
+            $fourthStreak = ($prev['close'] > $prev['open']);
+        } elseif ($plotDirection === 'DOWN') {
+            $fourthStreak = ($prev['close'] < $prev['open']);
+        }
+    }
+
+    // Evaluate this one record for the plot page.
+    $plotEval = null;
+    if (!empty($plotCandles) && $plotMeta['valid']) {
+        $plotEval = evaluatePatternTrade(
+            $plotCandles, $plotDirection, (float)$plotTarget,
+            $plotSignalTs, $plotSessionEndTs, $plotNews
+        );
+    }
+
+    // Convert only for display; calculations remain Unix.
+    $plotJsCandles = [];
+    foreach ($plotCandles as $pc) {
+        $dt = (new DateTime('@'.$pc['time']))->setTimezone($IST);
+        $plotJsCandles[] = [
+            'time'=>$pc['time'],
+            'label'=>$dt->format('H:i'),
+            'date'=>$dt->format('Y-m-d H:i'),
+            'o'=>$pc['open'],'h'=>$pc['high'],'l'=>$pc['low'],'c'=>$pc['close']
+        ];
+    }
+
+    $setupIndices = [];
+    if ($plotAlertIndex >= 4) {
+        $setupIndices = [$plotAlertIndex-4,$plotAlertIndex-3,$plotAlertIndex-2,$plotAlertIndex-1,$plotAlertIndex];
+    }
+
+    header('Content-Type: text/html; charset=UTF-8');
+    ?>
+    <!doctype html>
+    <html>
+    <head>
+      <meta charset="utf-8">
+      <title>Setup Plot #<?= htmlspecialchars((string)$plotId) ?></title>
+      <style>
+        body{font-family:Arial,sans-serif;margin:20px;background:#f6f7f9;color:#111}
+        .top{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+        .card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:12px 16px;margin:10px 0}
+        .ok{font-weight:700}.bad{font-weight:700}
+        .chartWrap{overflow:auto;background:#fff;border:1px solid #ccc;border-radius:10px;padding:10px}
+        canvas{display:block}
+        button{padding:8px 12px;border:1px solid #999;border-radius:6px;background:#fff;cursor:pointer}
+        table{border-collapse:collapse;width:100%;max-width:1100px;background:#fff}
+        td,th{padding:7px 9px;border:1px solid #ddd;text-align:left}
+        code{background:#eee;padding:2px 4px}
+      </style>
+    </head>
+    <body>
+      <div class="top">
+        <h2 style="margin:0">Setup Verification — #<?= htmlspecialchars((string)$plotId) ?> <?= htmlspecialchars($plotPair) ?></h2>
+        <button onclick="history.back()">← Back</button>
+      </div>
+
+      <div class="card">
+        <table>
+          <tr><th>Signal</th><td><?= htmlspecialchars($plotAlertIST) ?> IST</td></tr>
+          <tr><th>Unix signal</th><td><?= (int)$plotSignalTs ?></td></tr>
+          <tr><th>Direction</th><td><?= htmlspecialchars($plotDirection) ?></td></tr>
+          <tr><th>Stored target</th><td><?= number_format((float)$plotTrade['stored_target'],5) ?></td></tr>
+          <tr><th>Recalculated target</th><td><?= $plotTarget === null ? 'N/A' : number_format((float)$plotTarget,5) ?></td></tr>
+          <tr><th>C3 50% midpoint</th><td><?= $plotC3Mid === null ? 'N/A' : number_format((float)$plotC3Mid,5) ?></td></tr>
+          <tr><th>C4/C5 touched C3 50%</th><td class="<?= $plotMidTouched ? 'bad':'ok' ?>"><?= $plotMidTouched ? 'YES — STRONG' : 'NO — WEAK / 50% NOT TOUCHED' ?></td></tr>
+          <tr><th>C4/C5 opposite colour</th><td class="<?= $oppositeOk ? 'ok':'bad' ?>"><?= $oppositeOk ? 'YES':'NO' ?></td></tr>
+          <tr><th>C4/C5 touched C3 open</th><td class="<?= $openNotTouched ? 'ok':'bad' ?>"><?= $openNotTouched ? 'NO — valid pullback' : 'YES — pullback rule violated' ?></td></tr>
+          <tr><th>4th same-colour candle before C1</th><td><?= $fourthStreak === null ? 'Not available' : ($fourthStreak ? 'YES':'NO') ?></td></tr>
+          <tr><th>Target reason</th><td><?= htmlspecialchars((string)$plotMeta['target_reason']) ?></td></tr>
+          <tr><th>Evaluator result</th><td><?= $plotEval ? htmlspecialchars(strtoupper($plotEval['result']).' — '.$plotEval['reason']) : 'Not evaluated (invalid setup / no candles)' ?></td></tr>
+        </table>
+      </div>
+
+      <div class="card">
+        <b>Colour legend:</b>
+        C1–C5 are highlighted. Dashed horizontal line = C3 50% midpoint.
+        Target line = recalculated target. The chart labels are IST.
+      </div>
+
+      <div class="chartWrap">
+        <canvas id="chart" width="<?= max(1200, count($plotJsCandles)*18) ?>" height="650"></canvas>
+      </div>
+
+      <script>
+      const candles = <?= json_encode($plotJsCandles, JSON_NUMERIC_CHECK|JSON_UNESCAPED_SLASHES) ?>;
+      const setupIndices = <?= json_encode($setupIndices, JSON_NUMERIC_CHECK) ?>;
+      const alertIndex = <?= (int)$plotAlertIndex ?>;
+      const mid = <?= $plotC3Mid === null ? 'null' : json_encode((float)$plotC3Mid) ?>;
+      const target = <?= $plotTarget === null ? 'null' : json_encode((float)$plotTarget) ?>;
+      const canvas = document.getElementById('chart');
+      const ctx = canvas.getContext('2d');
+
+      if (!candles.length) {
+        ctx.font='16px Arial';
+        ctx.fillText('No CSV candles found for this setup.',20,40);
+      } else {
+        const W=canvas.width,H=canvas.height;
+        const left=65,right=20,top=25,bottom=70;
+        const cw=Math.max(8,Math.min(18,(W-left-right)/candles.length));
+        const plotW=cw*candles.length;
+        const lows=candles.map(x=>x.l), highs=candles.map(x=>x.h);
+        let minP=Math.min(...lows), maxP=Math.max(...highs);
+        if(mid!==null){minP=Math.min(minP,mid);maxP=Math.max(maxP,mid);}
+        if(target!==null){minP=Math.min(minP,target);maxP=Math.max(maxP,target);}
+        const pad=(maxP-minP)*0.08 || 0.001;
+        minP-=pad; maxP+=pad;
+        const py=p=>top+(maxP-p)/(maxP-minP)*(H-top-bottom);
+        const ix=i=>left+i*cw+cw/2;
+
+        ctx.font='11px Arial';
+        ctx.strokeStyle='#ddd';
+        ctx.fillStyle='#333';
+
+        for(let g=0;g<=8;g++){
+          const p=minP+(maxP-minP)*g/8, y=py(p);
+          ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(left+plotW,y);ctx.stroke();
+          ctx.fillText(p.toFixed(5),5,y+4);
+        }
+
+        candles.forEach((x,i)=>{
+          const isSetup=setupIndices.includes(i);
+          const bodyTop=py(Math.max(x.o,x.c)), bodyBot=py(Math.min(x.o,x.c));
+          const xmid=ix(i);
+          const bodyH=Math.max(1,bodyBot-bodyTop);
+
+          ctx.strokeStyle = x.c>=x.o ? '#16823b' : '#b22';
+          ctx.beginPath();ctx.moveTo(xmid,py(x.h));ctx.lineTo(xmid,py(x.l));ctx.stroke();
+
+          ctx.fillStyle = x.c>=x.o ? '#8fd19e' : '#e58b8b';
+          if(isSetup) ctx.fillStyle = x.c>=x.o ? '#4caf50' : '#e53935';
+          ctx.fillRect(xmid-cw*0.32,bodyTop,cw*0.64,bodyH);
+
+          if(i===alertIndex){
+            ctx.strokeStyle='#111';ctx.lineWidth=2;
+            ctx.strokeRect(xmid-cw*0.45,py(x.h)-4,cw*0.9,py(x.l)-py(x.h)+8);
+            ctx.lineWidth=1;
+          }
+
+          if(i%5===0 || i===alertIndex){
+            ctx.save();ctx.translate(xmid,H-bottom+20);ctx.rotate(-Math.PI/4);
+            ctx.fillStyle='#333';ctx.fillText(x.label,0,0);ctx.restore();
+          }
+        });
+
+        function line(price,label,dash){
+          if(price===null)return;
+          const y=py(price);
+          ctx.save();ctx.strokeStyle='#333';ctx.setLineDash(dash?[6,5]:[]);
+          ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(left+plotW,y);ctx.stroke();
+          ctx.setLineDash([]);ctx.fillStyle='#111';ctx.fillText(label+' '+Number(price).toFixed(5),left+5,y-5);ctx.restore();
+        }
+        line(mid,'C3 50%',true);
+        line(target,'TARGET',false);
+
+        ctx.fillStyle='#111';
+        ctx.fillText('C1', ix(setupIndices[0])-7, 15);
+        ctx.fillText('C2', ix(setupIndices[1])-7, 15);
+        ctx.fillText('C3', ix(setupIndices[2])-7, 15);
+        ctx.fillText('C4', ix(setupIndices[3])-7, 15);
+        ctx.fillText('C5', ix(setupIndices[4])-7, 15);
+      }
+      </script>
+    </body>
+    </html>
+    <?php
+    exit;
 }
 
 // -------------------------------------------------------
@@ -678,19 +964,22 @@ if (isset($_GET['mode']) && $_GET['mode'] === 'test') {
 }
 
 // -------------------------------------------------------
-// BOOTSTRAP trade_outcome_details — UNCHANGED
+// BOOTSTRAP trade_outcome_details
+// NEVER create/alter tables in debug or combined PDF mode.
 // -------------------------------------------------------
-$conn->query("
-    CREATE TABLE IF NOT EXISTS trade_outcome_details (
-        raw_trade_id   INT(11)        NOT NULL,
-        pair_name      VARCHAR(20)    DEFAULT NULL,
-        trade_result   VARCHAR(20)    DEFAULT NULL,
-        win_loss_time  DATETIME       DEFAULT NULL,
-        win_loss_price DECIMAL(10,5)  DEFAULT NULL,
-        created_at     TIMESTAMP      DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (raw_trade_id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=latin1
-");
+if (!$debugMode && !isset($_GET['combined_pdf'])) {
+    $conn->query("
+        CREATE TABLE IF NOT EXISTS trade_outcome_details (
+            raw_trade_id   INT(11)        NOT NULL,
+            pair_name      VARCHAR(20)    DEFAULT NULL,
+            trade_result   VARCHAR(20)    DEFAULT NULL,
+            signal_evaluation  DATETIME       DEFAULT NULL,
+            win_loss_price DECIMAL(10,5)  DEFAULT NULL,
+            created_at     TIMESTAMP      DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (raw_trade_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=latin1
+    ");
+}
 
 // -------------------------------------------------------
 // LOAD NEWS EVENTS — UPDATED
@@ -703,7 +992,7 @@ $conn->query("
 // If event_time is a full DATETIME string, use directly.
 // All news unix timestamps are derived from IST interpretation.
 // -------------------------------------------------------
-$newsEvents = [];
+$newsEvents = []; // Reset/load the selected date-range news events.
 $newsRes = $conn->query(
     "SELECT impact, event_date, event_time
      FROM   economic_events
@@ -727,6 +1016,1573 @@ if ($newsRes) {
     $newsRes->free();
 }
 
+
+// ============================================================
+// COMBINED PDF REPORT — ?combined_pdf=1
+// ============================================================
+// One PDF containing every trade in the selected date range.
+//
+// MEMORY-SAFE / READ-ONLY DESIGN:
+//   • No INSERT / UPDATE / DELETE / CREATE TABLE.
+//   • Uses MYSQLI_USE_RESULT so the entire SQL result is not buffered.
+//   • Processes ONE trade at a time.
+//   • Does NOT keep $allRows in memory.
+//   • Does NOT keep all PDF pages in PHP memory.
+//   • Completed PDF pages are written to a temporary file on disk.
+//   • Only the current page + current trade/candles remain in RAM.
+//   • Final PDF is streamed directly from the temporary file.
+// ============================================================
+if (isset($_GET['combined_pdf']) && $_GET['combined_pdf'] === '1') {
+
+    // Keep the combined-report path bounded to the hosting limit.
+    // The important memory saving comes from streaming to disk, not
+    // from increasing this number.
+    ini_set('memory_limit', '512M');
+    set_time_limit(0);
+    gc_enable();
+
+    class HistoricalPdfWriter {
+        private float $W = 841.89;   // A4 landscape points
+        private float $H = 595.28;
+        private string $content = '';
+        private int $pageNo = 0;
+
+        // Only tiny PDF metadata is kept in RAM.
+        private array $pageObjects = [];
+        private array $offsets = [];
+        private int $nextObject = 4;
+
+        private $fh = null;
+        private string $tempPath = '';
+
+        public function __construct() {
+            $this->tempPath = tempnam(sys_get_temp_dir(), 'histpdf_');
+
+            if ($this->tempPath === false) {
+                throw new RuntimeException('Unable to create temporary PDF file.');
+            }
+
+            $this->fh = fopen($this->tempPath, 'w+b');
+
+            if (!$this->fh) {
+                @unlink($this->tempPath);
+                throw new RuntimeException('Unable to open temporary PDF file.');
+            }
+
+            fwrite($this->fh, "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        }
+
+        public function __destruct() {
+            if (is_resource($this->fh)) {
+                fclose($this->fh);
+            }
+
+            if ($this->tempPath !== '' && file_exists($this->tempPath)) {
+                @unlink($this->tempPath);
+            }
+        }
+
+        public function addPage(): void {
+            if ($this->pageNo > 0) {
+                $this->flushCurrentPage();
+            }
+
+            $this->pageNo++;
+            $this->content = '';
+
+            $this->setLineWidth(0.6);
+            $this->setStrokeGray(0.0);
+            $this->setFillGray(0.0);
+        }
+
+        /**
+         * Writes the completed page directly to disk.
+         *
+         * This is the key memory fix:
+         * the old implementation stored every page in $pages[].
+         */
+        private function flushCurrentPage(): void {
+            $pageObj   = $this->nextObject++;
+            $streamObj = $this->nextObject++;
+
+            $pageOffset = ftell($this->fh);
+            if ($pageOffset === false) {
+                throw new RuntimeException('Unable to get PDF file position.');
+            }
+
+            $this->offsets[$pageObj] = $pageOffset;
+
+            fwrite(
+                $this->fh,
+                $pageObj . " 0 obj\n" .
+                "<< /Type /Page /Parent 2 0 R " .
+                "/MediaBox [0 0 {$this->W} {$this->H}] " .
+                "/Resources << /Font << /F1 3 0 R >> >> " .
+                "/Contents {$streamObj} 0 R >>\n" .
+                "endobj\n"
+            );
+
+            $streamOffset = ftell($this->fh);
+            if ($streamOffset === false) {
+                throw new RuntimeException('Unable to get PDF stream position.');
+            }
+
+            $this->offsets[$streamObj] = $streamOffset;
+
+            $len = strlen($this->content);
+
+            fwrite(
+                $this->fh,
+                $streamObj . " 0 obj\n" .
+                "<< /Length {$len} >>\n" .
+                "stream\n"
+            );
+
+            fwrite($this->fh, $this->content);
+            fwrite($this->fh, "endstream\nendobj\n");
+
+            $this->pageObjects[] = $pageObj;
+
+            // Release the completed page immediately.
+            $this->content = '';
+        }
+
+        /**
+         * Finish the PDF.
+         *
+         * Returns the temporary PDF path instead of returning the entire
+         * PDF as one giant PHP string.
+         */
+        public function finish(): string {
+            if ($this->pageNo > 0) {
+                $this->flushCurrentPage();
+            }
+
+            // Object 2: Pages tree.
+            // Object order does not matter in PDF, so this can be written
+            // after all page objects are already on disk.
+            $offset = ftell($this->fh);
+            if ($offset === false) {
+                throw new RuntimeException('Unable to get PDF position.');
+            }
+
+            $this->offsets[2] = $offset;
+
+            $kids = [];
+            foreach ($this->pageObjects as $pageObj) {
+                $kids[] = $pageObj . ' 0 R';
+            }
+
+            fwrite(
+                $this->fh,
+                "2 0 obj\n" .
+                "<< /Type /Pages /Kids [" . implode(' ', $kids) . "] " .
+                "/Count " . count($this->pageObjects) . " >>\n" .
+                "endobj\n"
+            );
+
+            // Object 3: Helvetica font.
+            $offset = ftell($this->fh);
+            if ($offset === false) {
+                throw new RuntimeException('Unable to get PDF position.');
+            }
+
+            $this->offsets[3] = $offset;
+
+            fwrite(
+                $this->fh,
+                "3 0 obj\n" .
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\n" .
+                "endobj\n"
+            );
+
+            // Object 1: catalog.
+            $offset = ftell($this->fh);
+            if ($offset === false) {
+                throw new RuntimeException('Unable to get PDF position.');
+            }
+
+            $this->offsets[1] = $offset;
+
+            fwrite(
+                $this->fh,
+                "1 0 obj\n" .
+                "<< /Type /Catalog /Pages 2 0 R >>\n" .
+                "endobj\n"
+            );
+
+            $xref = ftell($this->fh);
+            if ($xref === false) {
+                throw new RuntimeException('Unable to get PDF xref position.');
+            }
+
+            $objectCount = $this->nextObject;
+
+            fwrite(
+                $this->fh,
+                "xref\n0 {$objectCount}\n" .
+                "0000000000 65535 f \n"
+            );
+
+            for ($n = 1; $n < $objectCount; $n++) {
+                $off = $this->offsets[$n] ?? 0;
+                fwrite($this->fh, sprintf("%010d 00000 n \n", $off));
+            }
+
+            fwrite(
+                $this->fh,
+                "trailer\n" .
+                "<< /Size {$objectCount} /Root 1 0 R >>\n" .
+                "startxref\n{$xref}\n" .
+                "%%EOF"
+            );
+
+            fflush($this->fh);
+
+            return $this->tempPath;
+        }
+
+        public function deleteTempFile(): void {
+            if (is_resource($this->fh)) {
+                fclose($this->fh);
+                $this->fh = null;
+            }
+
+            if ($this->tempPath !== '' && file_exists($this->tempPath)) {
+                @unlink($this->tempPath);
+            }
+
+            $this->tempPath = '';
+        }
+
+        private function esc(string $s): string {
+            $s = preg_replace('/[^\x20-\x7E\n\r\t]/', '?', $s);
+            return str_replace(
+                ['\\','(',')'],
+                ['\\\\','\\(','\\)'],
+                $s
+            );
+        }
+
+        public function text(float $x,float $y,string $s,float $size=8): void {
+            $this->content .=
+                "BT /F1 {$size} Tf 1 0 0 1 {$x} {$y} Tm (" .
+                $this->esc($s) .
+                ") Tj ET\n";
+        }
+
+        public function line(float $x1,float $y1,float $x2,float $y2): void {
+            $this->content .= "{$x1} {$y1} m {$x2} {$y2} l S\n";
+        }
+
+        public function rect(
+            float $x,
+            float $y,
+            float $w,
+            float $h,
+            bool $fill=false
+        ): void {
+            $this->content .=
+                "{$x} {$y} {$w} {$h} re " .
+                ($fill ? 'f' : 'S') .
+                "\n";
+        }
+
+        public function setStrokeGray(float $g): void {
+            $this->content .= $g . " G\n";
+        }
+
+        public function setFillGray(float $g): void {
+            $this->content .= $g . " g\n";
+        }
+
+        // RGB helpers used by the full-session trade chart.
+        public function setStrokeRGB(float $r, float $g, float $b): void {
+            $this->content .= $r . " " . $g . " " . $b . " RG\n";
+        }
+
+        public function setFillRGB(float $r, float $g, float $b): void {
+            $this->content .= $r . " " . $g . " " . $b . " rg\n";
+        }
+
+        public function setLineWidth(float $w): void {
+            $this->content .= $w . " w\n";
+        }
+
+        public function setDash(bool $on): void {
+            $this->content .= $on
+                ? "[4 3] 0 d\n"
+                : "[] 0 d\n";
+        }
+
+        public function width(): float {
+            return $this->W;
+        }
+
+        public function height(): float {
+            return $this->H;
+        }
+    }
+
+    function pdfMoney($v): string {
+        return is_numeric($v)
+            ? number_format((float)$v, 5, '.', '')
+            : '-';
+    }
+
+    function pdfWrap(string $text, int $maxChars = 110): array {
+        $text = trim(preg_replace('/\s+/', ' ', $text));
+
+        if ($text === '') {
+            return [''];
+        }
+
+        $words = preg_split('/\s+/', $text);
+        $lines = [];
+        $line = '';
+
+        foreach ($words as $w) {
+            if (strlen($line) + strlen($w) + 1 <= $maxChars) {
+                $line .= ($line === '' ? '' : ' ') . $w;
+            } else {
+                $lines[] = $line;
+                $line = $w;
+            }
+        }
+
+        if ($line !== '') {
+            $lines[] = $line;
+        }
+
+        return $lines;
+    }
+
+    try {
+        $pdf = new HistoricalPdfWriter();
+
+        // -------------------------------------------------------
+        // FIRST PAGE — report introduction.
+        // The final summary is added after all trades are processed,
+        // because calculating it first would require a second full pass.
+        // -------------------------------------------------------
+        $pdf->addPage();
+        $pdf->text(36,555,'HISTORICAL TRADING EVALUATION — COMBINED REPORT',18);
+        $pdf->text(36,535,"Range: {$startDate} to {$endDate} IST",10);
+        $pdf->text(36,518,'READ-ONLY REPORT — no database writes are performed by this mode.',9);
+        $pdf->text(36,495,'MEMORY-SAFE MODE — trades and PDF pages are processed one at a time.',9);
+        $pdf->text(36,478,'The final summary page is appended after all trades are evaluated.',9);
+
+        $pdf->text(36,445,'Report contents per trade:',12);
+
+        $items = [
+            'Signal / pair / direction / DB result',
+            'C1–C5 OHLC',
+            'C1–C3 direction validation',
+            'C4/C5 pullback validation',
+            'C3 midpoint + strong/weak',
+            'News + wick override data',
+            'Stored target vs recalculated target',
+            'Calculated result + reason',
+            'IST timing + resolution',
+            'Full 5-minute chart: setup → signal → outcome → 21:30 IST',
+        ];
+
+        $yy = 420;
+        foreach ($items as $it) {
+            $pdf->text(55,$yy,'• '.$it,9);
+            $yy -= 18;
+        }
+
+        // -------------------------------------------------------
+        // FETCH ALL SELECTED TRADES WITHOUT MYSQL BUFFERING.
+        // IMPORTANT:
+        // No other DB query is executed while this unbuffered result
+        // is active. News was already loaded above.
+        // -------------------------------------------------------
+        $safeStart = $conn->real_escape_string($startDate);
+        $safeEnd   = $conn->real_escape_string($endDate);
+
+        $pdfSql = "
+            SELECT
+                p.raw_trade_id,
+                p.pair_name,
+                p.price_target AS stored_target,
+                p.trade_direction,
+                p.signal_generation_ist,
+                p.trade_result AS db_trade_result,
+
+                r.O1,r.H1,r.L1,r.C1,
+                r.O2,r.H2,r.L2,r.C2,
+                r.O3,r.H3,r.L3,r.C3,
+                r.O4,r.H4,r.L4,r.C4,
+                r.O5,r.H5,r.L5,r.C5
+
+            FROM prediction_trade_data p
+            INNER JOIN raw_trade_data r
+                ON p.raw_trade_id = r.id
+
+            WHERE p.signal_generation_ist >= '{$safeStart} 00:00:00'
+              AND p.signal_generation_ist <= '{$safeEnd} 23:59:59'
+
+            ORDER BY p.raw_trade_id ASC
+        ";
+
+        $pdfRes = $conn->query($pdfSql, MYSQLI_USE_RESULT);
+
+        if (!$pdfRes) {
+            throw new RuntimeException(
+                'Combined PDF query failed: ' . $conn->error
+            );
+        }
+
+        $summary = [
+            'total'                => 0,
+            'win'                  => 0,
+            'loss'                 => 0,
+            'pending'              => 0,
+            'setup_not_formed'     => 0,
+            'invalid_window'       => 0,
+            'skipped_invalid_setup'=> 0,
+            'error'                => 0,
+        ];
+
+        $tradePageCount = 0;
+
+        // -------------------------------------------------------
+        // PROCESS ONE TRADE AT A TIME.
+        // There is deliberately NO $allRows[] here.
+        // -------------------------------------------------------
+        while ($tr = $pdfRes->fetch_assoc()) {
+
+            $pair  = (string)$tr['pair_name'];
+            $dir   = (string)$tr['trade_direction'];
+            $alert = (string)$tr['signal_generation_ist'];
+
+            try {
+                $sdt = new DateTime($alert, $IST);
+            } catch (Exception $e) {
+                $summary['error']++;
+                continue;
+            }
+
+            $sts   = $sdt->getTimestamp();
+            $sdate = $sdt->format('Y-m-d');
+
+            $sess = (new DateTime(
+                $sdate . ' 21:30:00',
+                $IST
+            ))->getTimestamp();
+
+            // ---------------------------------------------------
+            // Build setup.
+            // ---------------------------------------------------
+            $setup = [
+                [
+                    'O'=>(float)$tr['O1'],
+                    'H'=>(float)$tr['H1'],
+                    'L'=>(float)$tr['L1'],
+                    'C'=>(float)$tr['C1']
+                ],
+                [
+                    'O'=>(float)$tr['O2'],
+                    'H'=>(float)$tr['H2'],
+                    'L'=>(float)$tr['L2'],
+                    'C'=>(float)$tr['C2']
+                ],
+                [
+                    'O'=>(float)$tr['O3'],
+                    'H'=>(float)$tr['H3'],
+                    'L'=>(float)$tr['L3'],
+                    'C'=>(float)$tr['C3']
+                ],
+                [
+                    'O'=>(float)$tr['O4'],
+                    'H'=>(float)$tr['H4'],
+                    'L'=>(float)$tr['L4'],
+                    'C'=>(float)$tr['C4']
+                ],
+                [
+                    'O'=>(float)$tr['O5'],
+                    'H'=>(float)$tr['H5'],
+                    'L'=>(float)$tr['L5'],
+                    'C'=>(float)$tr['C5']
+                ],
+            ];
+
+            $meta = calculateTarget(
+                $setup,
+                $dir,
+                $sts,
+                is_array($newsEvents) ? $newsEvents : []
+            );
+
+            $csv = getHistoricalCsvPath($pair, $alert);
+
+            $candles = file_exists($csv)
+                ? fetchHistoricalCandles($csv, $sts, $sess)
+                : [];
+
+            $eval = null;
+
+            if ($meta['valid'] && !empty($candles)) {
+                $eval = evaluatePatternTrade(
+                    $candles,
+                    $dir,
+                    (float)$meta['final_target'],
+                    $sts,
+                    $sess,
+                    is_array($newsEvents) ? $newsEvents : []
+                );
+            }
+
+            $calc = $eval['result']
+                ?? ($meta['valid'] ? 'error' : 'setup_not_formed');
+
+            if (($calc === 'win' || $calc === 'loss')
+                && isset($eval['time'])) {
+
+                $rdt = (new DateTime('@'.$eval['time']))
+                    ->setTimezone($IST);
+
+                if (
+                    $rdt->format('Y-m-d') !== $sdate ||
+                    $rdt->getTimestamp() > $sess
+                ) {
+                    $calc = 'invalid_window';
+                }
+            }
+
+            $summary['total']++;
+
+            if (isset($summary[$calc])) {
+                $summary[$calc]++;
+            } else {
+                $summary['error']++;
+            }
+
+            // ---------------------------------------------------
+            // TRADE PAGE — written immediately to PDF.
+            // ---------------------------------------------------
+            $pdf->addPage();
+            $tradePageCount++;
+
+            $id = (int)$tr['raw_trade_id'];
+
+            $pdf->text(
+                30,
+                565,
+                "TRADE #{$id} — {$pair} — {$dir}",
+                15
+            );
+
+            $dbResult = $tr['db_trade_result'] ?? 'NULL';
+
+            $pdf->text(
+                30,
+                548,
+                'Signal IST: '.$sdt->format('Y-m-d H:i:s').
+                ' | DB result: '.$dbResult.
+                ' | Calculated: '.strtoupper($calc),
+                9
+            );
+
+            $pdf->line(30,540,812,540);
+
+            $leftX = 30;
+            $yy = 520;
+
+            $validC1C3 = $meta['valid'];
+
+            $opp = $dir === 'UP'
+                ? (
+                    $setup[3]['C'] < $setup[3]['O'] &&
+                    $setup[4]['C'] < $setup[4]['O']
+                  )
+                : (
+                    $setup[3]['C'] > $setup[3]['O'] &&
+                    $setup[4]['C'] > $setup[4]['O']
+                  );
+
+            $openOK = $dir === 'UP'
+                ? (
+                    $setup[3]['L'] > $setup[2]['O'] &&
+                    $setup[4]['L'] > $setup[2]['O']
+                  )
+                : (
+                    $setup[3]['H'] < $setup[2]['O'] &&
+                    $setup[4]['H'] < $setup[2]['O']
+                  );
+
+            $pdf->text(
+                $leftX,
+                $yy,
+                'SETUP / TARGET DETAILS',
+                10
+            );
+            $yy -= 15;
+
+            $details = [
+                'C1-C3 direction: '.($validC1C3?'VALID':'INVALID'),
+                'C4-C5 opposite colour: '.($opp?'YES':'NO'),
+                'Pullback avoids C3 open: '.($openOK?'YES':'NO'),
+                'C3 midpoint: '.pdfMoney($meta['c3_midpoint']),
+                'Pullback strength: '.($meta['pullback_strength']??'-'),
+                'Target reason: '.($meta['target_reason']??'-'),
+                'Stored target: '.pdfMoney($tr['stored_target']),
+                'Recalculated target: '.pdfMoney($meta['final_target']),
+                'Target difference: '.pdfMoney(
+                    abs(
+                        (float)$tr['stored_target'] -
+                        (float)($meta['final_target'] ?? 0)
+                    )
+                ),
+                'News: '.(
+                    $meta['news_found']
+                    ? 'Impact '.$meta['news_impact'].
+                      ' @ '.$meta['news_time_ist'].' IST'
+                    : 'None in next 10 min'
+                ),
+                'Avg C1-C3 range: '.pdfMoney($meta['avg_size']),
+                'C3 wick: '.pdfMoney($meta['wick_size']).
+                    ' | prominent: '.
+                    ($meta['wick_prominent']?'YES':'NO'),
+                'Calculated result: '.strtoupper($calc).
+                    ' | '.($eval['reason']??$meta['target_reason']),
+            ];
+
+            foreach ($details as $d) {
+                $pdf->text($leftX,$yy,$d,8);
+                $yy -= 13;
+            }
+
+            // ---------------------------------------------------
+            // OHLC
+            // ---------------------------------------------------
+            $pdf->text(30,325,'CANDLE OHLC',10);
+
+            $cy = 310;
+            $cx = 30;
+
+            foreach ($setup as $i=>$c) {
+                $pdf->text(
+                    $cx,
+                    $cy,
+                    'C'.($i+1).' O '.$c['O'].' H '.$c['H'],
+                    7
+                );
+
+                $pdf->text(
+                    $cx,
+                    $cy-11,
+                    'L '.$c['L'].' C '.$c['C'],
+                    7
+                );
+
+                $cx += 155;
+            }
+
+            // ---------------------------------------------------
+            // FULL TRADE TIMELINE CANDLE CHART
+            //
+            // Shows:
+            //   • C1-C5 setup candles
+            //   • signal candle
+            //   • every 5-minute candle through 21:30 IST
+            //   • breaking candle
+            //   • entry / confirmation candle
+            //   • actual WIN / LOSS candle
+            //   • exact WIN / LOSS timestamp
+            //   • C3 midpoint and recalculated target
+            //   • 21:30 IST session boundary
+            // ---------------------------------------------------
+
+            $chartX = 30;
+            $chartY = 55;
+            $chartW = 782;
+            $chartH = 270;
+
+            // Keep the setup context (C1-C5), then show every candle
+            // from the signal candle through the 21:30 IST session end.
+            $chartStartIndex = max(
+                0,
+                ($alertIndex ?? 0) - 4
+            );
+
+            $chartCandles = [];
+
+            foreach ($candles as $ci => $cc) {
+                if ($ci < $chartStartIndex) {
+                    continue;
+                }
+
+                // The evaluator is valid only through the 21:30 IST
+                // session boundary. Do not draw candles after it.
+                if ($cc['time'] > $sess) {
+                    break;
+                }
+
+                $chartCandles[] = [
+                    'index' => $ci,
+                    'time'  => $cc['time'],
+                    'open'  => $cc['open'],
+                    'high'  => $cc['high'],
+                    'low'   => $cc['low'],
+                    'close' => $cc['close'],
+                ];
+            }
+
+            // Find the actual alert candle inside the loaded candle array.
+            $alertIndex = -1;
+            foreach ($candles as $ci => $cc) {
+                if (
+                    $sts >= $cc['time'] &&
+                    $sts < ($cc['time'] + 300)
+                ) {
+                    $alertIndex = $ci;
+                    break;
+                }
+            }
+
+            // Rebuild the chart slice now that alertIndex is known.
+            $chartCandles = [];
+            $chartStartIndex = ($alertIndex >= 4) ? $alertIndex - 4 : 0;
+
+            foreach ($candles as $ci => $cc) {
+                if ($ci < $chartStartIndex) {
+                    continue;
+                }
+                if ($cc['time'] > $sess) {
+                    break;
+                }
+                $chartCandles[] = [
+                    'index' => $ci,
+                    'time'  => $cc['time'],
+                    'open'  => $cc['open'],
+                    'high'  => $cc['high'],
+                    'low'   => $cc['low'],
+                    'close' => $cc['close'],
+                ];
+            }
+
+            $setupIndexMap = [];
+            if ($alertIndex >= 4) {
+                $setupIndexMap = [
+                    $alertIndex - 4 => 'C1',
+                    $alertIndex - 3 => 'C2',
+                    $alertIndex - 2 => 'C3',
+                    $alertIndex - 1 => 'C4',
+                    $alertIndex     => 'C5',
+                ];
+            }
+
+            // Work out the evaluator's breaking / entry / outcome candles.
+            $outcomeTs  = isset($eval['time']) ? (int)$eval['time'] : null;
+            $breakingTs = null;
+            $entryTs    = null;
+
+            if (
+                ($calc === 'win' || $calc === 'loss') &&
+                $outcomeTs !== null
+            ) {
+                $reasonText = strtolower((string)($eval['reason'] ?? ''));
+
+                if (strpos($reasonText, 'direct win') !== false) {
+                    // Breaking candle -> next candle is the outcome/entry.
+                    $breakingTs = $outcomeTs - 300;
+                    $entryTs    = $outcomeTs;
+                } else {
+                    // MTG1 / Failed: breaking -> entry -> outcome.
+                    $breakingTs = $outcomeTs - 600;
+                    $entryTs    = $outcomeTs - 300;
+                }
+            }
+
+            $chartPrices = [];
+
+            foreach ($chartCandles as $cc) {
+                $chartPrices[] = $cc['high'];
+                $chartPrices[] = $cc['low'];
+            }
+
+            if ($meta['c3_midpoint'] !== null) {
+                $chartPrices[] = (float)$meta['c3_midpoint'];
+            }
+
+            if ($meta['final_target'] !== null) {
+                $chartPrices[] = (float)$meta['final_target'];
+            }
+
+            if (!empty($chartPrices)) {
+                $minP = min($chartPrices);
+                $maxP = max($chartPrices);
+            } else {
+                $minP = 0.0;
+                $maxP = 1.0;
+            }
+
+            $priceRange = $maxP - $minP;
+            $pad = $priceRange > 0
+                ? $priceRange * 0.08
+                : 0.001;
+
+            $minP -= $pad;
+            $maxP += $pad;
+
+            // Title above the chart.
+            $pdf->text(
+                $chartX,
+                $chartY + $chartH + 32,
+                htmlspecialchars(
+                    $pair.' — 5 Minute Candles — '.
+                    $sdate.' — Signal '.$sdt->format('H:i').' IST → 21:30 IST'
+                ),
+                11
+            );
+
+            // Outcome summary at the top-right of the chart.
+            $outcomeLabel = strtoupper($calc);
+            if ($calc === 'win' && $outcomeTs !== null) {
+                $od = (new DateTime('@'.$outcomeTs))->setTimezone($IST);
+                $outcomeLabel .= ' @ '.$od->format('H:i:s').' IST';
+            } elseif ($calc === 'loss' && $outcomeTs !== null) {
+                $od = (new DateTime('@'.$outcomeTs))->setTimezone($IST);
+                $outcomeLabel .= ' @ '.$od->format('H:i:s').' IST';
+            }
+
+            $pdf->text(
+                610,
+                $chartY + $chartH + 32,
+                'RESULT: '.$outcomeLabel,
+                10
+            );
+
+            // Plot coordinate helpers.
+            $py = function($p) use (
+                $chartY,
+                $chartH,
+                $minP,
+                $maxP
+            ) {
+                return $chartY +
+                    (($p-$minP)/($maxP-$minP))*$chartH;
+            };
+
+            // Background / border.
+            $pdf->setFillGray(0.97);
+            $pdf->rect(
+                $chartX,
+                $chartY,
+                $chartW,
+                $chartH,
+                true
+            );
+            $pdf->setFillGray(0.0);
+            $pdf->setStrokeGray(0.75);
+            $pdf->rect(
+                $chartX,
+                $chartY,
+                $chartW,
+                $chartH,
+                false
+            );
+            $pdf->setStrokeGray(0.0);
+
+            $count = count($chartCandles);
+
+            if ($count > 0) {
+
+                $step = $chartW / max(1, $count);
+                $bodyW = max(
+                    2.0,
+                    min(9.0, $step * 0.58)
+                );
+
+                // Horizontal grid / price labels.
+                $pdf->setStrokeGray(0.88);
+
+                for ($g = 0; $g <= 5; $g++) {
+                    $p = $minP + (($maxP-$minP) * $g / 5.0);
+                    $gy = $py($p);
+
+                    $pdf->line(
+                        $chartX,
+                        $gy,
+                        $chartX+$chartW,
+                        $gy
+                    );
+
+                    $pdf->setStrokeGray(0.0);
+                    $pdf->text(
+                        2,
+                        $gy-3,
+                        number_format($p,5,'.',''),
+                        6
+                    );
+                    $pdf->setStrokeGray(0.88);
+                }
+
+                $pdf->setStrokeGray(0.0);
+
+                // Candle drawing.
+                foreach ($chartCandles as $localIndex => $cc) {
+
+                    $globalIndex = $cc['index'];
+
+                    $x = $chartX +
+                         ($localIndex + 0.5) * $step;
+
+                    $yo = $py($cc['open']);
+                    $yc = $py($cc['close']);
+                    $yh = $py($cc['high']);
+                    $yl = $py($cc['low']);
+
+                    $isBull = $cc['close'] >= $cc['open'];
+
+                    $isSetup = isset(
+                        $setupIndexMap[$globalIndex]
+                    );
+
+                    $isSignal = (
+                        $globalIndex === $alertIndex
+                    );
+
+                    $isBreaking = (
+                        $breakingTs !== null &&
+                        $cc['time'] === $breakingTs
+                    );
+
+                    $isEntry = (
+                        $entryTs !== null &&
+                        $cc['time'] === $entryTs
+                    );
+
+                    $isOutcome = (
+                        $outcomeTs !== null &&
+                        $cc['time'] === $outcomeTs &&
+                        ($calc === 'win' || $calc === 'loss')
+                    );
+
+                    // Priority:
+                    // outcome > entry > breaking > signal > setup > normal.
+                    if ($isOutcome) {
+                        if ($calc === 'win') {
+                            $pdf->setStrokeRGB(0.00,0.55,0.10);
+                            $pdf->setFillRGB(0.25,0.78,0.35);
+                        } else {
+                            $pdf->setStrokeRGB(0.75,0.00,0.00);
+                            $pdf->setFillRGB(1.00,0.25,0.25);
+                        }
+                    } elseif ($isEntry) {
+                        $pdf->setStrokeRGB(0.85,0.55,0.00);
+                        $pdf->setFillRGB(1.00,0.80,0.25);
+                    } elseif ($isBreaking) {
+                        $pdf->setStrokeRGB(0.95,0.35,0.00);
+                        $pdf->setFillRGB(1.00,0.55,0.10);
+                    } elseif ($isSignal) {
+                        $pdf->setStrokeRGB(0.45,0.00,0.70);
+                        $pdf->setFillRGB(0.70,0.25,0.85);
+                    } elseif ($isSetup) {
+                        $pdf->setStrokeRGB(0.05,0.25,0.80);
+                        $pdf->setFillRGB(0.30,0.55,1.00);
+                    } elseif ($isBull) {
+                        $pdf->setStrokeRGB(0.05,0.45,0.20);
+                        $pdf->setFillRGB(0.55,0.78,0.60);
+                    } else {
+                        $pdf->setStrokeRGB(0.75,0.05,0.05);
+                        $pdf->setFillRGB(1.00,0.55,0.55);
+                    }
+
+                    // Wick.
+                    $pdf->setLineWidth(
+                        ($isOutcome || $isBreaking || $isEntry || $isSignal)
+                            ? 1.4
+                            : 0.7
+                    );
+
+                    $pdf->line(
+                        $x,
+                        $yl,
+                        $x,
+                        $yh
+                    );
+
+                    // Body.
+                    $bodyY = min($yo,$yc);
+                    $bodyH = max(
+                        1.2,
+                        abs($yc-$yo)
+                    );
+
+                    $pdf->rect(
+                        $x-$bodyW/2,
+                        $bodyY,
+                        $bodyW,
+                        $bodyH,
+                        true
+                    );
+
+                    // Outline important candles.
+                    if (
+                        $isOutcome ||
+                        $isEntry ||
+                        $isBreaking ||
+                        $isSignal
+                    ) {
+                        $pdf->setStrokeRGB(0.0,0.0,0.0);
+                        $pdf->setLineWidth(1.0);
+
+                        $pdf->rect(
+                            $x-$bodyW/2-1.2,
+                            $bodyY-1.2,
+                            $bodyW+2.4,
+                            $bodyH+2.4,
+                            false
+                        );
+                    }
+
+                    // Restore normal black stroke after each candle.
+                    $pdf->setStrokeRGB(0.0,0.0,0.0);
+                    $pdf->setFillGray(0.0);
+                    $pdf->setLineWidth(0.6);
+
+                    // C1-C5 labels below the chart.
+                    if ($isSetup) {
+                        $pdf->text(
+                            $x-7,
+                            $chartY-12,
+                            $setupIndexMap[$globalIndex],
+                            6
+                        );
+                    }
+
+                    // Time labels: every ~30 minutes, plus all important candles.
+                    $importantTime =
+                        $isSignal ||
+                        $isBreaking ||
+                        $isEntry ||
+                        $isOutcome;
+
+                    if (
+                        $importantTime ||
+                        ($localIndex % 6 === 0) ||
+                        $localIndex === $count-1
+                    ) {
+                        $td = (new DateTime('@'.$cc['time']))
+                            ->setTimezone($IST);
+
+                        $pdf->text(
+                            $x-12,
+                            $chartY-24,
+                            $td->format('H:i'),
+                            6
+                        );
+                    }
+                }
+
+                // C3 midpoint.
+                if ($meta['c3_midpoint'] !== null) {
+                    $pdf->setStrokeRGB(0.05,0.30,0.90);
+                    $pdf->setDash(true);
+
+                    $midY = $py(
+                        (float)$meta['c3_midpoint']
+                    );
+
+                    $pdf->line(
+                        $chartX,
+                        $midY,
+                        $chartX+$chartW,
+                        $midY
+                    );
+
+                    $pdf->setDash(false);
+                    $pdf->setStrokeRGB(0.0,0.0,0.0);
+
+                    $pdf->text(
+                        $chartX+$chartW-125,
+                        $midY+4,
+                        'C3 MID '.
+                        pdfMoney($meta['c3_midpoint']),
+                        7
+                    );
+                }
+
+                // Target.
+                if ($meta['final_target'] !== null) {
+                    $pdf->setStrokeRGB(0.10,0.10,0.10);
+                    $pdf->setDash(true);
+
+                    $targetY = $py(
+                        (float)$meta['final_target']
+                    );
+
+                    $pdf->line(
+                        $chartX,
+                        $targetY,
+                        $chartX+$chartW,
+                        $targetY
+                    );
+
+                    $pdf->setDash(false);
+                    $pdf->setStrokeRGB(0.0,0.0,0.0);
+
+                    $pdf->text(
+                        $chartX+$chartW-125,
+                        $targetY-10,
+                        'TARGET '.
+                        pdfMoney($meta['final_target']),
+                        7
+                    );
+                }
+
+                // Session-end vertical boundary at exactly 21:30 IST.
+                $sessionX = null;
+
+                foreach ($chartCandles as $localIndex => $cc) {
+                    if ($sess >= $cc['time'] &&
+                        $sess < ($cc['time'] + 300)
+                    ) {
+                        $sessionX =
+                            $chartX +
+                            ($localIndex + 0.5) * $step;
+                        break;
+                    }
+                }
+
+                // If 21:30 is exactly the first candle after the displayed
+                // range, put the boundary at the right edge.
+                if ($sessionX === null) {
+                    $lastVisible = end($chartCandles);
+
+                    if (
+                        $lastVisible &&
+                        $sess >= $lastVisible['time']
+                    ) {
+                        $sessionX = $chartX+$chartW;
+                    }
+                }
+
+                if ($sessionX !== null) {
+                    $pdf->setStrokeRGB(0.20,0.20,0.20);
+                    $pdf->setDash(true);
+
+                    $pdf->line(
+                        $sessionX,
+                        $chartY,
+                        $sessionX,
+                        $chartY+$chartH
+                    );
+
+                    $pdf->setDash(false);
+                    $pdf->setStrokeRGB(0.0,0.0,0.0);
+
+                    $pdf->text(
+                        min($sessionX-35,$chartX+$chartW-70),
+                        $chartY+$chartH-12,
+                        'SESSION END',
+                        7
+                    );
+
+                    $pdf->text(
+                        min($sessionX-25,$chartX+$chartW-55),
+                        $chartY+$chartH-24,
+                        '21:30',
+                        7
+                    );
+                }
+
+                // Explicit signal marker.
+                if ($alertIndex >= 0) {
+                    foreach ($chartCandles as $localIndex => $cc) {
+                        if ($cc['index'] !== $alertIndex) {
+                            continue;
+                        }
+
+                        $sx =
+                            $chartX +
+                            ($localIndex + 0.5) * $step;
+
+                        $pdf->setStrokeRGB(0.45,0.00,0.70);
+                        $pdf->setDash(true);
+
+                        $pdf->line(
+                            $sx,
+                            $chartY,
+                            $sx,
+                            $chartY+$chartH
+                        );
+
+                        $pdf->setDash(false);
+                        $pdf->setStrokeRGB(0.0,0.0,0.0);
+
+                        $pdf->text(
+                            max($chartX,$sx-22),
+                            $chartY+$chartH-12,
+                            'SIGNAL',
+                            7
+                        );
+
+                        $pdf->text(
+                            max($chartX,$sx-22),
+                            $chartY+$chartH-24,
+                            $sdt->format('H:i'),
+                            7
+                        );
+
+                        break;
+                    }
+                }
+
+                // Explicit WIN / LOSS marker and exact time.
+                if (
+                    $outcomeTs !== null &&
+                    ($calc === 'win' || $calc === 'loss')
+                ) {
+                    foreach ($chartCandles as $localIndex => $cc) {
+                        if ($cc['time'] !== $outcomeTs) {
+                            continue;
+                        }
+
+                        $ox =
+                            $chartX +
+                            ($localIndex + 0.5) * $step;
+
+                        $od = (new DateTime('@'.$outcomeTs))
+                            ->setTimezone($IST);
+
+                        if ($calc === 'win') {
+                            $pdf->setFillRGB(0.00,0.55,0.10);
+                            $pdf->setStrokeRGB(0.00,0.35,0.05);
+                            $label = 'WIN';
+                        } else {
+                            $pdf->setFillRGB(0.80,0.00,0.00);
+                            $pdf->setStrokeRGB(0.55,0.00,0.00);
+                            $label = 'LOSS';
+                        }
+
+                        // Small result callout box.
+                        $boxW = 62;
+                        $boxH = 25;
+                        $boxX = max(
+                            $chartX,
+                            min(
+                                $chartX+$chartW-$boxW,
+                                $ox-$boxW/2
+                            )
+                        );
+                        $boxY = $chartY+$chartH+2;
+
+                        $pdf->rect(
+                            $boxX,
+                            $boxY,
+                            $boxW,
+                            $boxH,
+                            true
+                        );
+
+                        $pdf->setStrokeRGB(0.0,0.0,0.0);
+                        $pdf->setFillGray(0.0);
+
+                        $pdf->text(
+                            $boxX+18,
+                            $boxY+14,
+                            $label,
+                            9
+                        );
+
+                        $pdf->text(
+                            $boxX+7,
+                            $boxY+4,
+                            $od->format('H:i:s'),
+                            7
+                        );
+
+                        // Arrow from callout to the actual outcome candle.
+                        $pdf->line(
+                            $boxX+$boxW/2,
+                            $boxY,
+                            $ox,
+                            $py($cc['high'])+8
+                        );
+
+                        break;
+                    }
+                }
+
+                // Breaking marker.
+                if ($breakingTs !== null) {
+                    foreach ($chartCandles as $localIndex => $cc) {
+                        if ($cc['time'] !== $breakingTs) {
+                            continue;
+                        }
+
+                        $bx =
+                            $chartX +
+                            ($localIndex + 0.5) * $step;
+
+                        $bd = (new DateTime('@'.$breakingTs))
+                            ->setTimezone($IST);
+
+                        $pdf->text(
+                            max($chartX,$bx-22),
+                            $chartY+$chartH+2,
+                            'BREAK',
+                            6
+                        );
+
+                        $pdf->text(
+                            max($chartX,$bx-22),
+                            $chartY+$chartH-9,
+                            $bd->format('H:i'),
+                            6
+                        );
+
+                        break;
+                    }
+                }
+
+                // Entry / confirmation marker.
+                if ($entryTs !== null) {
+                    foreach ($chartCandles as $localIndex => $cc) {
+                        if ($cc['time'] !== $entryTs) {
+                            continue;
+                        }
+
+                        $ex =
+                            $chartX +
+                            ($localIndex + 0.5) * $step;
+
+                        $ed = (new DateTime('@'.$entryTs))
+                            ->setTimezone($IST);
+
+                        $pdf->text(
+                            max($chartX,$ex-20),
+                            $chartY+$chartH+2,
+                            'ENTRY',
+                            6
+                        );
+
+                        $pdf->text(
+                            max($chartX,$ex-20),
+                            $chartY+$chartH-9,
+                            $ed->format('H:i'),
+                            6
+                        );
+
+                        break;
+                    }
+                }
+
+                // Compact legend under the chart.
+                $legendY = 18;
+
+                $pdf->setFillRGB(0.30,0.55,1.00);
+                $pdf->rect(30,$legendY,9,9,true);
+                $pdf->setFillGray(0.0);
+                $pdf->text(43,$legendY+1,'C1-C5 setup',6);
+
+                $pdf->setFillRGB(0.70,0.25,0.85);
+                $pdf->rect(120,$legendY,9,9,true);
+                $pdf->setFillGray(0.0);
+                $pdf->text(133,$legendY+1,'Signal',6);
+
+                $pdf->setFillRGB(1.00,0.55,0.10);
+                $pdf->rect(175,$legendY,9,9,true);
+                $pdf->setFillGray(0.0);
+                $pdf->text(188,$legendY+1,'Breaking',6);
+
+                $pdf->setFillRGB(1.00,0.80,0.25);
+                $pdf->rect(245,$legendY,9,9,true);
+                $pdf->setFillGray(0.0);
+                $pdf->text(258,$legendY+1,'Entry',6);
+
+                $pdf->setFillRGB(0.25,0.78,0.35);
+                $pdf->rect(295,$legendY,9,9,true);
+                $pdf->setFillGray(0.0);
+                $pdf->text(308,$legendY+1,'WIN',6);
+
+                $pdf->setFillRGB(1.00,0.25,0.25);
+                $pdf->rect(340,$legendY,9,9,true);
+                $pdf->setFillGray(0.0);
+                $pdf->text(353,$legendY+1,'LOSS',6);
+
+                $pdf->setStrokeRGB(0.10,0.10,0.10);
+                $pdf->setDash(true);
+                $pdf->line(395,$legendY+4,425,$legendY+4);
+                $pdf->setDash(false);
+                $pdf->setStrokeRGB(0.0,0.0,0.0);
+                $pdf->text(430,$legendY+1,'Target / midpoint guides',6);
+            }
+
+            $pdf->text(
+                30,
+                45,
+                'All timestamps are IST. Unix timestamps are used internally only for candle/news comparisons.',
+                7
+            );
+
+            // ---------------------------------------------------
+            // IMPORTANT MEMORY CLEANUP.
+            // The next trade starts with a clean working set.
+            // ---------------------------------------------------
+            unset(
+                $candles,
+                $setup,
+                $meta,
+                $eval,
+                $tr,
+                $py,
+                $allPrices,
+                $details
+            );
+
+            if (($summary['total'] % 100) === 0) {
+                gc_collect_cycles();
+            }
+        }
+
+        $pdfRes->free();
+
+        // -------------------------------------------------------
+        // FINAL SUMMARY PAGE.
+        // -------------------------------------------------------
+        $pdf->addPage();
+
+        $pdf->text(
+            36,
+            555,
+            'FINAL EVALUATION SUMMARY',
+            18
+        );
+
+        $pdf->text(
+            36,
+            535,
+            "Range: {$startDate} to {$endDate} IST",
+            10
+        );
+
+        $summaryLines = [
+            'Total trades: '.$summary['total'],
+            'Calculated WIN: '.$summary['win'],
+            'Calculated LOSS: '.$summary['loss'],
+            'Calculated PENDING: '.$summary['pending'],
+            'Setup not formed: '.$summary['setup_not_formed'],
+            'Invalid resolution window: '.$summary['invalid_window'],
+            'Invalid setup: '.$summary['skipped_invalid_setup'],
+            'Errors / missing CSV: '.$summary['error'],
+            'Trade detail pages: '.$tradePageCount,
+        ];
+
+        $y = 485;
+
+        foreach ($summaryLines as $line) {
+            $pdf->text(55,$y,$line,12);
+            $y -= 24;
+        }
+
+        $pdf->text(
+            36,
+            235,
+            'READ-ONLY / MEMORY-SAFE REPORT',
+            11
+        );
+
+        $pdf->text(
+            36,
+            215,
+            'No database records were inserted, updated, deleted, or created by combined_pdf mode.',
+            9
+        );
+
+        $pdf->text(
+            36,
+            198,
+            'PDF pages were streamed to a temporary disk file while processing trades one at a time.',
+            9
+        );
+
+        // -------------------------------------------------------
+        // FINISH WITHOUT BUILDING A GIANT $pdfData STRING.
+        // -------------------------------------------------------
+        $pdfPath = $pdf->finish();
+
+        if (!file_exists($pdfPath)) {
+            throw new RuntimeException(
+                'Combined PDF temporary file was not created.'
+            );
+        }
+
+        clearstatcache(true, $pdfPath);
+
+        $pdfSize = filesize($pdfPath);
+
+        if ($pdfSize === false) {
+            throw new RuntimeException(
+                'Unable to determine combined PDF size.'
+            );
+        }
+
+        $conn->close();
+
+        // Prevent PHP output buffering from retaining the PDF.
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+
+        header('Content-Type: application/pdf');
+        header(
+            'Content-Disposition: inline; filename="historical_combined_report_'.
+            $startDate.'_to_'.$endDate.'.pdf"'
+        );
+        header('Content-Length: '.$pdfSize);
+        header('Cache-Control: no-store, no-cache, must-revalidate');
+        header('Pragma: no-cache');
+
+        $stream = fopen($pdfPath,'rb');
+
+        if (!$stream) {
+            $pdf->deleteTempFile();
+            http_response_code(500);
+            echo 'Unable to open generated PDF.';
+            exit;
+        }
+
+        fpassthru($stream);
+        fclose($stream);
+
+        // Delete the temporary file after it has been sent.
+        $pdf->deleteTempFile();
+
+        exit;
+
+    } catch (Throwable $e) {
+
+        if (isset($pdfRes) && $pdfRes instanceof mysqli_result) {
+            @$pdfRes->free();
+        }
+
+        if (isset($conn) && $conn instanceof mysqli) {
+            @$conn->close();
+        }
+
+        if (isset($pdf) && $pdf instanceof HistoricalPdfWriter) {
+            @$pdf->deleteTempFile();
+        }
+
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+
+        header('Content-Type: text/plain; charset=UTF-8', true, 500);
+
+        echo "Combined PDF generation failed.\n";
+        echo "Error: ".$e->getMessage()."\n";
+
+        exit;
+    }
+}
+
 // -------------------------------------------------------
 // UPSERT — UNCHANGED
 // NOTE: price_target is intentionally NOT updated here.
@@ -734,11 +2590,11 @@ if ($newsRes) {
 //       and win_loss details are written.
 // -------------------------------------------------------
 $saveStmt = $conn->prepare("
-    INSERT INTO trade_outcome_details (raw_trade_id, pair_name, trade_result, win_loss_time, win_loss_price)
+    INSERT INTO trade_outcome_details (raw_trade_id, pair_name, trade_result, signal_evaluation, win_loss_price)
     VALUES (?, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
         trade_result   = VALUES(trade_result),
-        win_loss_time  = VALUES(win_loss_time),
+        signal_evaluation  = VALUES(signal_evaluation),
         win_loss_price = VALUES(win_loss_price)
 ");
 
@@ -782,8 +2638,8 @@ do {
                p.pair_name,
                p.price_target              AS stored_target,
                p.trade_direction,
-               p.last_alert_time,
-               UNIX_TIMESTAMP(r.created_at) AS created_at_unixtime,
+               p.signal_generation_ist,
+               (TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',r.signal_generation_ist)-19800) AS created_at_unixtime,
                r.O1, r.H1, r.L1, r.C1,
                r.O2, r.H2, r.L2, r.C2,
                r.O3, r.H3, r.L3, r.C3,
@@ -791,8 +2647,8 @@ do {
                r.O5, r.H5, r.L5, r.C5
         FROM   prediction_trade_data p
         INNER JOIN raw_trade_data r ON p.raw_trade_id = r.id
-        WHERE  p.last_alert_time >= '{$startDate} 00:00:00'
-        AND    p.last_alert_time <= '{$endDate} 23:59:59'
+        WHERE  p.signal_generation_ist >= '{$startDate} 00:00:00'
+        AND    p.signal_generation_ist <= '{$endDate} 23:59:59'
         AND    p.raw_trade_id > {$lastId}
         {$resultFilter}
         ORDER BY p.raw_trade_id ASC
@@ -813,25 +2669,25 @@ do {
 
     while ($trade = $result->fetch_assoc()) {
         $pair          = $trade['pair_name'];
-        $lastAlertTime = $trade['last_alert_time'];  // IST datetime string
+        $lastAlertTime = $trade['signal_generation_ist'];  // IST datetime string
         $direction     = $trade['trade_direction'];  // 'UP' or 'DOWN'
         $storedTarget  = (float)$trade['stored_target'];
         $lastId        = (int)$trade['raw_trade_id'];
         $createdAtUnix = (int)$trade['created_at_unixtime'];
 
-        // ---- Signal timestamp — authoritative source: last_alert_time (IST) ----
-        // last_alert_time was stored by recover_historical.php as:
+        // ---- Signal timestamp — authoritative source: signal_generation_ist (IST) ----
+        // signal_generation_ist was stored by recover_historical.php as:
         //   $candle['dt']->format('Y-m-d H:i:s')  where $candle['dt'] is in IST
         // So: new DateTime($lastAlertTime, $IST)->getTimestamp() gives the correct unix ts.
         $signalDt  = new DateTime($lastAlertTime, $IST);
         $signalTs  = $signalDt->getTimestamp();
 
-        // Audit log: compare last_alert_time unix vs created_at unix (expect ≤ a few seconds diff)
+        // Audit log: compare signal_generation_ist unix vs created_at unix (expect ≤ a few seconds diff)
         $tsDiff = abs($signalTs - $createdAtUnix);
         if ($debugMode && $tsDiff > 5) {
             echo "  ⚠ TS_DIFF [{$pair}] #{$lastId}: "
-               . "last_alert_time-based={$signalTs}  created_at-based={$createdAtUnix}  diff={$tsDiff}s\n"
-               . "    Using last_alert_time as authoritative signal timestamp.\n";
+               . "signal_generation_ist-based={$signalTs}  created_at-based={$createdAtUnix}  diff={$tsDiff}s\n"
+               . "    Using signal_generation_ist as authoritative signal timestamp.\n";
         }
 
         // ---- IST date of signal ----
@@ -868,11 +2724,19 @@ do {
         // Recalculate target — full spec decision tree.
         // NEVER uses stored prediction_trade_data.price_target for evaluation.
         // ----------------------------------------------------------------
-        $tMeta = calculateTarget($setupCandles, $direction, $signalTs, $newsEvents);
+$tMeta = calculateTarget(
+    $setupCandles,
+    $direction,
+    $signalTs,
+    is_array($newsEvents) ? $newsEvents : []
+);
 
         // ---- GATE 2: Setup validity ----
         if (!$tMeta['valid']) {
             echo "  SKIP_SETUP [{$pair}] #{$lastId} | {$lastAlertTime} | {$tMeta['target_reason']}\n";
+            if ($debugMode) {
+                echo "  <button type=\"button\" onclick=\"window.open('?plot_id={$lastId}','_blank')\">📈 Plot / Verify Setup #{$lastId}</button>\n";
+            }
             $counts['skipped_invalid_setup']++;
             $processed++;
             continue; // no DB write
@@ -905,14 +2769,14 @@ do {
         }
 
         // ---- Evaluate with RECALCULATED target ----
-        $eval = evaluatePatternTrade(
-            $candles,
-            $direction,
-            $recalcTarget,
-            $signalTs,
-            $sessionEndTs,
-            $newsEvents
-        );
+$eval = evaluatePatternTrade(
+    $candles,
+    $direction,
+    $recalcTarget,
+    $signalTs,
+    $sessionEndTs,
+    is_array($newsEvents) ? $newsEvents : []
+);
 
         $resType        = $eval['result'];
         $winLossTimeIST = null;
@@ -951,7 +2815,7 @@ do {
             $sc = $setupCandles;
             echo "\n  ══ DEBUG #{$lastId} {$pair} ══════════════════════════════════\n";
             echo "  Signal IST       : {$lastAlertTime}\n";
-            echo "  Signal Unix      : {$signalTs}  (source: last_alert_time)\n";
+            echo "  Signal Unix      : {$signalTs}  (source: signal_generation_ist)\n";
             echo "  created_at Unix  : {$createdAtUnix}  (diff: {$tsDiff}s)\n";
             echo "  Signal date IST  : {$signalDateIST}\n";
             echo "  Direction        : {$direction}\n";
@@ -971,6 +2835,13 @@ do {
             printf("  Recalc target   : %.5f  (diff: %.5f)\n",
                 $recalcTarget, abs($recalcTarget - $storedTarget));
             echo "  Target reason   : {$tMeta['target_reason']}\n";
+            if ($tMeta['c3_midpoint'] !== null) {
+                $midTouched = ($direction === 'UP')
+                    ? ($sc[3]['H'] >= $tMeta['c3_midpoint'] || $sc[4]['H'] >= $tMeta['c3_midpoint'])
+                    : ($sc[3]['L'] <= $tMeta['c3_midpoint'] || $sc[4]['L'] <= $tMeta['c3_midpoint']);
+                echo "  C3 50% touched  : " . ($midTouched ? "YES (STRONG)" : "NO (WEAK)") . "\n";
+            }
+            echo "  <button type=\"button\" onclick=\"window.open('?plot_id={$lastId}','_blank')\">📈 Plot / Verify Setup #{$lastId}</button>\n";
 
             if ($tMeta['news_found']) {
                 echo "  News (qualifying): Impact {$tMeta['news_impact']} @ {$tMeta['news_time_ist']} IST\n";
@@ -1001,9 +2872,11 @@ do {
             $saveStmt->bind_param('isssd', $lastId, $pair, $resType, $winLossTimeIST, $winLossPrice);
             $saveStmt->execute();
 
+            // signal_evaluation = IST time the result was decided (win/loss candle), else the alert time — never NOW()
+            $evalIST = $winLossTimeIST ?? $lastAlertTime;
             $conn->query(
                 "UPDATE prediction_trade_data
-                 SET    trade_result = '{$resType}', updated_at = NOW()
+                 SET    trade_result = '{$resType}', signal_evaluation = '{$evalIST}'
                  WHERE  raw_trade_id = {$lastId}"
             );
         }

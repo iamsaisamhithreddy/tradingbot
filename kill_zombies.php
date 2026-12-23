@@ -2,7 +2,7 @@
 /**
  * kill_zombies.php
  * Upload to public_html, open in browser ONCE, then DELETE immediately.
- * URL: https://saireddy.site/kill_zombies.php?key=admin
+ * URL: https://tradeedify.in/kill_zombies.php?key=admin
  */
 
 $PASSWORD = 'admin';

@@ -57,11 +57,11 @@ function clusterImplication($d) {
 // ── FETCH TRADES ──────────────────────────────────────────────────────────────
 $sql = "SELECT raw_trade_id AS id,
                pair_name,
-               last_alert_time AS signal_time,
+               signal_generation_ist AS signal_time,
                trade_result
         FROM prediction_trade_data
         WHERE trade_result IN ('win', 'loss')
-        ORDER BY last_alert_time ASC";
+        ORDER BY signal_generation_ist ASC";
 
 $res = $conn->query($sql);
 if (!$res) die("<b>Query failed:</b> " . $conn->error);

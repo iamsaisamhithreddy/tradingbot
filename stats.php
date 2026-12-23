@@ -8,7 +8,7 @@ $selectedPair = isset($_GET['pair']) ? $_GET['pair'] : 'All';
 $safePair = $conn->real_escape_string($selectedPair);
 
 $pairFilter = ($selectedPair !== 'All') ? " AND pair_name = '$safePair'" : "";
-$timeFilter = " AND TIME(COALESCE(win_loss_time, created_at)) BETWEEN '13:00:00' AND '21:30:00'";
+$timeFilter = " AND TIME(COALESCE(signal_evaluation, created_at)) BETWEEN '13:00:00' AND '21:30:00'";
 
 // ==========================================
 // CSV EXPORT HANDLER
@@ -20,10 +20,10 @@ if (isset($_GET['export'])) {
     $out = fopen('php://output', 'w');
 
     if ($type === 'trades') {
-        fputcsv($out, ['id','pair_name','trade_result','created_at','win_loss_time']);
-        $q = $conn->query("SELECT id,pair_name,trade_result,created_at,win_loss_time
+        fputcsv($out, ['id','pair_name','trade_result','created_at','signal_evaluation']);
+        $q = $conn->query("SELECT raw_trade_id AS id,pair_name,trade_result,created_at,signal_evaluation
                            FROM trade_outcome_details WHERE 1=1 $pairFilter $timeFilter
-                           ORDER BY COALESCE(win_loss_time, created_at) DESC");
+                           ORDER BY COALESCE(signal_evaluation, created_at) DESC");
         while ($r = $q->fetch_assoc()) fputcsv($out, $r);
     }
     elseif ($type === 'pairs') {
@@ -40,7 +40,7 @@ if (isset($_GET['export'])) {
     }
     elseif ($type === 'matrix') {
         fputcsv($out, ['pair_name','day_name','wins','losses','raw_win_rate','normalized_edge']);
-        $q = $conn->query("SELECT pair_name, DAYNAME(COALESCE(win_loss_time,created_at)) d,
+        $q = $conn->query("SELECT pair_name, DAYNAME(COALESCE(signal_evaluation,created_at)) d,
             SUM(trade_result='win') w, SUM(trade_result='loss') l
             FROM trade_outcome_details WHERE pair_name!='' $pairFilter $timeFilter
             GROUP BY pair_name, d");
@@ -219,14 +219,14 @@ $aiMatrixString = "";
 
 // Monthly Data
 $monthlySql = "SELECT 
-    DATE_FORMAT(COALESCE(win_loss_time, created_at), '%Y-%m') as sort_month,
-    DATE_FORMAT(COALESCE(win_loss_time, created_at), '%M %Y') AS month_year,
+    DATE_FORMAT(COALESCE(signal_evaluation, created_at), '%Y-%m') as sort_month,
+    DATE_FORMAT(COALESCE(signal_evaluation, created_at), '%M %Y') AS month_year,
     COUNT(*) as total_signals,
     SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) as monthly_wins,
     SUM(CASE WHEN trade_result = 'loss' THEN 1 ELSE 0 END) as monthly_losses,
     ((SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) + 2) / (SUM(CASE WHEN trade_result IN ('win', 'loss') THEN 1 ELSE 0 END) + 4)) * 100 as normalized_edge
 FROM trade_outcome_details
-WHERE COALESCE(win_loss_time, created_at) IS NOT NULL $pairFilter $timeFilter
+WHERE COALESCE(signal_evaluation, created_at) IS NOT NULL $pairFilter $timeFilter
 GROUP BY sort_month, month_year
 ORDER BY sort_month ASC";
 
@@ -274,10 +274,10 @@ if ($monthlyResult && $monthlyResult->num_rows > 0) {
 // Session Data
 $sessionSql = "SELECT 
     CASE 
-        WHEN TIME(COALESCE(win_loss_time, created_at)) BETWEEN '17:30:00' AND '21:30:00' THEN 'London / New York Overlap'
-        WHEN TIME(COALESCE(win_loss_time, created_at)) BETWEEN '12:30:00' AND '17:29:59' THEN 'London Session'
-        WHEN (TIME(COALESCE(win_loss_time, created_at)) >= '21:30:01' OR TIME(COALESCE(win_loss_time, created_at)) <= '02:29:59') THEN 'New York Session'
-        WHEN TIME(COALESCE(win_loss_time, created_at)) BETWEEN '02:30:00' AND '12:29:59' THEN 'Asian / Tokyo Session'
+        WHEN TIME(COALESCE(signal_evaluation, created_at)) BETWEEN '17:30:00' AND '21:30:00' THEN 'London / New York Overlap'
+        WHEN TIME(COALESCE(signal_evaluation, created_at)) BETWEEN '12:30:00' AND '17:29:59' THEN 'London Session'
+        WHEN (TIME(COALESCE(signal_evaluation, created_at)) >= '21:30:01' OR TIME(COALESCE(signal_evaluation, created_at)) <= '02:29:59') THEN 'New York Session'
+        WHEN TIME(COALESCE(signal_evaluation, created_at)) BETWEEN '02:30:00' AND '12:29:59' THEN 'Asian / Tokyo Session'
         ELSE 'Other'
     END AS trading_session,
     COUNT(*) as total_signals,
@@ -285,21 +285,21 @@ $sessionSql = "SELECT
     SUM(CASE WHEN trade_result = 'loss' THEN 1 ELSE 0 END) as session_losses,
     ((SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) + 2) / (SUM(CASE WHEN trade_result IN ('win', 'loss') THEN 1 ELSE 0 END) + 4)) * 100 as normalized_edge
 FROM trade_outcome_details
-WHERE COALESCE(win_loss_time, created_at) IS NOT NULL $pairFilter $timeFilter
+WHERE COALESCE(signal_evaluation, created_at) IS NOT NULL $pairFilter $timeFilter
 GROUP BY trading_session
 ORDER BY normalized_edge DESC";
 $sessionResult = $conn->query($sessionSql);
 
 // Global Day Data
 $globalDaySql = "SELECT 
-    DAYNAME(COALESCE(win_loss_time, created_at)) as day_name,
-    DAYOFWEEK(COALESCE(win_loss_time, created_at)) as day_num,
+    DAYNAME(COALESCE(signal_evaluation, created_at)) as day_name,
+    DAYOFWEEK(COALESCE(signal_evaluation, created_at)) as day_num,
     COUNT(*) as total_signals,
     SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) as day_wins,
     SUM(CASE WHEN trade_result = 'loss' THEN 1 ELSE 0 END) as day_losses,
     ((SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) + 2) / (SUM(CASE WHEN trade_result IN ('win', 'loss') THEN 1 ELSE 0 END) + 4)) * 100 as normalized_edge
 FROM trade_outcome_details
-WHERE COALESCE(win_loss_time, created_at) IS NOT NULL $pairFilter $timeFilter
+WHERE COALESCE(signal_evaluation, created_at) IS NOT NULL $pairFilter $timeFilter
 GROUP BY day_name, day_num
 ORDER BY day_num ASC";
 $globalDayResult = $conn->query($globalDaySql);
@@ -307,7 +307,7 @@ $globalDayResult = $conn->query($globalDaySql);
 // Pair-Day Matrix
 $pairDaySql = "SELECT 
     pair_name,
-    DAYNAME(COALESCE(win_loss_time, created_at)) as day_name,
+    DAYNAME(COALESCE(signal_evaluation, created_at)) as day_name,
     SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) as pd_wins,
     SUM(CASE WHEN trade_result = 'loss' THEN 1 ELSE 0 END) as pd_losses
 FROM trade_outcome_details
@@ -343,11 +343,11 @@ $tableResult = $conn->query($tableSql);
 // BEST VS WORST TIMING - 1-HOUR IST WINDOWS
 // ==========================================================
 $timingSql = "SELECT
-    HOUR(COALESCE(win_loss_time, created_at)) AS hour_num,
+    HOUR(COALESCE(signal_evaluation, created_at)) AS hour_num,
     SUM(CASE WHEN trade_result = 'win' THEN 1 ELSE 0 END) AS timing_wins,
     SUM(CASE WHEN trade_result = 'loss' THEN 1 ELSE 0 END) AS timing_losses
 FROM trade_outcome_details
-WHERE COALESCE(win_loss_time, created_at) IS NOT NULL $pairFilter $timeFilter
+WHERE COALESCE(signal_evaluation, created_at) IS NOT NULL $pairFilter $timeFilter
 GROUP BY hour_num
 ORDER BY hour_num ASC";
 

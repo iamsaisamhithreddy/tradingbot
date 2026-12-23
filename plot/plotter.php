@@ -14,7 +14,7 @@
  * /dataset/dataset/USDJPY/FX_USDJPY-2026-09-10.csv
  *
  * All CSV timestamps are Unix UTC.
- * Database last_alert_time is UTC.
+ * Database signal_generation_ist / signal_evaluation are IST wall-clock times (all rows).
  */
 
 error_reporting(E_ALL);
@@ -162,13 +162,7 @@ function parseUtcTimestamp($value): int
     }
 }
 /**
- * Parse last_alert_time correctly based on historical/live storage format.
- *
- * Historical records before 2025-06-01:
- *     last_alert_time is stored as IST
- *
- * Live records from 2025-06-01 onward:
- *     last_alert_time is stored as UTC
+ * Parse signal_generation_ist. It is stored as IST (Asia/Kolkata wall clock) for every row.
  */
 function parseAlertTimestamp(string $value): int
 {
@@ -193,20 +187,9 @@ function parseAlertTimestamp(string $value): int
         }
     }
 
-    // Historical records: stored as IST
-    $datePrefix = substr($value, 0, 10);
-
-    if ($datePrefix < '2025-06-01') {
-        try {
-            return (new DateTime($value, $istTimezone))->getTimestamp();
-        } catch (Throwable $e) {
-            return 0;
-        }
-    }
-
-    // Live records: stored as UTC
+    // signal_generation_ist is stored as IST for every row (no historical/live split any more)
     try {
-        return (new DateTime($value, $utcTimezone))->getTimestamp();
+        return (new DateTime($value, $istTimezone))->getTimestamp();
     } catch (Throwable $e) {
         return 0;
     }
@@ -235,23 +218,12 @@ function parseOutcomeTimestamp($value, int $alertTimestamp = 0): ?int
     $value = trim((string)$value);
     if ($value === '' || $value === '0000-00-00 00:00:00') return null;
 
-    $candidates = [];
-    try { $candidates['ist'] = (new DateTime($value, $istTimezone))->getTimestamp(); } catch (Throwable $e) {}
-    try { $candidates['utc'] = (new DateTime($value, $utcTimezone))->getTimestamp(); } catch (Throwable $e) {}
-    if (!$candidates) return null;
-
-    if ($alertTimestamp > 0) {
-        $valid = array_filter($candidates, static function($ts) use ($alertTimestamp) {
-            return $ts >= $alertTimestamp;
-        });
-        if ($valid) {
-            // Choose the earliest valid interpretation after the alert.
-            return min($valid);
-        }
+    // signal_evaluation is stored in IST for every row (no IST/UTC guessing needed any more)
+    try {
+        return (new DateTime($value, $istTimezone))->getTimestamp();
+    } catch (Throwable $e) {
+        return null;
     }
-
-    // Backward-compatible default for ordinary outcome rows: IST.
-    return $candidates['ist'] ?? reset($candidates);
 }
 
 function parseCsvTimestamp($value): int
@@ -610,16 +582,16 @@ function fetchTrade(int $tradeId): ?array
 
     /*
      * IMPORTANT:
-     * last_alert_time is authoritative.
+     * signal_generation_ist is authoritative.
      *
-     * Do NOT use raw_trade_data.created_at because historical
+     * Do NOT use any raw_trade_data insertion time because historical
      * imported trades may have current insertion timestamps.
      */
     $sql = "
         SELECT
             p.*,
             o.trade_result,
-            o.win_loss_time,
+            o.signal_evaluation,
             o.win_loss_price
         FROM prediction_trade_data p
         LEFT JOIN trade_outcome_details o
@@ -801,24 +773,17 @@ function generateTradeChartGD(
     }
 
     $pair = $trade['pair_name'] ?? '';
-    $alertRaw = $trade['last_alert_time'] ?? '';
+    $alertRaw = $trade['signal_generation_ist'] ?? '';
 
     if (!$pair || !$alertRaw) {
-        error_log('[PLOTTER] Missing pair or last_alert_time for trade ' . $tradeId);
+        error_log('[PLOTTER] Missing pair or signal_generation_ist for trade ' . $tradeId);
         return false;
     }
 
     /*
-     * THIS IS THE IMPORTANT FIX.
-     *
-     * Use last_alert_time as UTC.
-     * Never use raw_trade_data.created_at.
+     * signal_generation_ist is the authoritative alert time and is stored as IST for every row
+     * (parseAlertTimestamp() reads it as Asia/Kolkata).
      */
-/*
- * last_alert_time storage depends on historical/live record date.
- * Historical (<2025-06-01) = IST
- * Live (>=2025-06-01) = UTC
- */
 $alertTimestamp = parseAlertTimestamp($alertRaw);
 
     if ($alertTimestamp <= 0) {
@@ -883,11 +848,11 @@ $alertTimestamp = parseAlertTimestamp($alertRaw);
     /*
      * Add outcome marker.
      *
-     * Existing win_loss_time in your database is treated as IST
+     * Existing signal_evaluation in your database is treated as IST
      * because your outcome importer stores it as IST.
      */
     $winLossTimestamp = parseOutcomeTimestamp(
-        $trade['win_loss_time'] ?? '',
+        $trade['signal_evaluation'] ?? '',
         $alertTimestamp
     );
 
@@ -1520,7 +1485,7 @@ if ($isDebug) {
         exit;
     }
 
-$alertRaw = $trade['last_alert_time'] ?? '';
+$alertRaw = $trade['signal_generation_ist'] ?? '';
 $alertTimestamp = parseAlertTimestamp($alertRaw);
 
     $windowStart = $alertTimestamp - 14400;
@@ -1691,7 +1656,7 @@ if ($isAjax && isset($_GET['trade_id'])) {
     );
 
 $alertTimestamp = parseAlertTimestamp(
-    $trade['last_alert_time'] ?? ''
+    $trade['signal_generation_ist'] ?? ''
 );
 
     $alertTimeIST = 'N/A';
@@ -1705,7 +1670,7 @@ $alertTimestamp = parseAlertTimestamp(
     $winLossTimeIST = null;
 
     $winLossTimestamp = parseOutcomeTimestamp(
-        $trade['win_loss_time'] ?? '',
+        $trade['signal_evaluation'] ?? '',
         $alertTimestamp
     );
     if ($winLossTimestamp !== null) {
@@ -1720,7 +1685,7 @@ $alertTimestamp = parseAlertTimestamp(
         'pair' => $trade['pair_name'],
         'direction' => strtoupper($trade['trade_direction'] ?? ''),
         'alertTimeIST' => $alertTimeIST,
-        'alertTimeUTC' => $trade['last_alert_time'],
+        'alertTimeUTC' => $trade['signal_generation_ist'],
         'tradeResult' => strtolower($trade['trade_result'] ?? 'pending'),
         'winLossTime' => $winLossTimeIST,
         'winLossPrice' => $trade['win_loss_price'] !== null
@@ -2115,7 +2080,7 @@ $sql = "
         p.raw_trade_id,
         p.pair_name,
         p.trade_direction,
-        p.last_alert_time,
+        p.signal_generation_ist,
         o.trade_result
     FROM prediction_trade_data p
     INNER JOIN trade_outcome_details o
@@ -2148,12 +2113,9 @@ if ($result && $result->num_rows > 0) {
             ? 'buy'
             : 'sell';
 
-        // Historical trades (<2025-06-01) stored last_alert_time as IST
-        $alertRawSidebar = $row['last_alert_time'] ?? '';
-        $isHistSidebar   = (substr($alertRawSidebar, 0, 10) < '2025-06-01');
-        $alertTs = $isHistSidebar
-            ? (new DateTime($alertRawSidebar, $istTimezone))->getTimestamp()
-            : parseUtcTimestamp($alertRawSidebar);
+        // signal_generation_ist is stored as IST for every row
+        $alertRawSidebar = $row['signal_generation_ist'] ?? '';
+        $alertTs = parseAlertTimestamp($alertRawSidebar);
 
         $alertIST = $alertTs > 0
             ? (new DateTime('@' . $alertTs))

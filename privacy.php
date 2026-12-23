@@ -4,10 +4,10 @@ error_reporting(E_ALL);
 ini_set('display_errors', 1);
 
 // Configuration for cPanel connection
-define('CPANEL_HOST', 'saireddy.site'); 
+define('CPANEL_HOST', 'tradeedify.in'); 
 define('CPANEL_PORT', '2083');
-define('CPANEL_USER', 'sairedd1'); 
-define('CPANEL_TOKEN', 'N74T0ON6VR80TMK7IMCPMXOHAV93LK82'); 
+define('CPANEL_USER', ''); 
+define('CPANEL_TOKEN', ''); 
 
 $message = '';
 $error = '';

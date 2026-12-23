@@ -1,6 +1,6 @@
 <?php
 // === PHP BACKEND ===
-define('WIT_TOKEN', 'TOKEN'); // Replace with your actual token
+define('WIT_TOKEN', 'RWG6LN52R44VEONELKE4C4VV7D67F3PN'); // Replace with your actual token
 
 // --- FILE STORAGE & CLEANUP ROUTINE ---
 $audio_dir = __DIR__ . '/shared_audio/';

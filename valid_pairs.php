@@ -32,13 +32,31 @@ SELECT
     r.O3, r.H3, r.L3, r.C3,
     r.O4, r.H4, r.L4, r.C4,
     r.O5, r.H5, r.L5, r.C5,
-    r.created_at
+    r.signal_generation_ist AS raw_signal_ist
 FROM prediction_trade_data p
 LEFT JOIN raw_trade_data r ON p.raw_trade_id = r.id
 ORDER BY p.raw_trade_id DESC
+LIMIT 200
 ";
 
-$result = $conn->query($sql);
+// SAFETY: only rows WITHOUT a price_target are (re)calculated. Recalculating every row on each page load
+// would rewrite the validated targets stored by the evaluation engine and run one UPDATE per trade.
+$sqlMissingTarget = "
+SELECT
+    p.*,
+    r.O1, r.H1, r.L1, r.C1,
+    r.O2, r.H2, r.L2, r.C2,
+    r.O3, r.H3, r.L3, r.C3,
+    r.O4, r.H4, r.L4, r.C4,
+    r.O5, r.H5, r.L5, r.C5,
+    r.signal_generation_ist AS raw_signal_ist
+FROM prediction_trade_data p
+LEFT JOIN raw_trade_data r ON p.raw_trade_id = r.id
+WHERE p.price_target IS NULL
+ORDER BY p.raw_trade_id DESC
+";
+
+$result = $conn->query($sqlMissingTarget);
 if($result && $result->num_rows>0){
     while($row=$result->fetch_assoc()){
         $candles = [
@@ -94,9 +112,8 @@ tr:nth-child(even){ background-color:#f9f9f9; }
 if($result && $result->num_rows>0){
     while($row=$result->fetch_assoc()){
         $price_target_display = $row['price_target']!==null ? number_format(floatval($row['price_target']),5) : "N/A";
-        $utc_time = new DateTime($row['created_at'], new DateTimeZone('UTC'));
-        $utc_time->setTimezone(new DateTimeZone('Asia/Kolkata'));
-        $ist_time = $utc_time->format('Y-m-d H:i:s');
+        // raw_trade_data.signal_generation_ist is already IST (no UTC -> IST shift)
+        $ist_time = (string)($row['raw_signal_ist'] ?? '');
         echo "<tr>
             <td>".htmlspecialchars($row['raw_trade_id'])."</td>
             <td>".htmlspecialchars($row['pair_name'])."</td>

@@ -64,8 +64,10 @@ if ($resultTrades && $resultTrades->num_rows > 0) {
         }
 
         // Mark trade as sent
-        $update = $conn->prepare("UPDATE prediction_trade_data SET sent_status = 1, last_alert_time = NOW() WHERE raw_trade_id = ?");
-        $update->bind_param("s", $trade['raw_trade_id']);
+        // signal_generation_ist is IST: write the IST wall clock explicitly (NOW() would be the DB session time zone)
+        $sentIst = (new DateTime('now', new DateTimeZone('Asia/Kolkata')))->format('Y-m-d H:i:s');
+        $update = $conn->prepare("UPDATE prediction_trade_data SET sent_status = 1, signal_generation_ist = ? WHERE raw_trade_id = ?");
+        $update->bind_param("ss", $sentIst, $trade['raw_trade_id']);
         $update->execute();
         $update->close();
     }
@@ -298,14 +300,14 @@ function pinMessage($botToken, $chatId, $messageId) {
 
 function fetchPatternById($id) {
     global $conn; 
-    $sql = "SELECT pair_name, created_at, O1, H1, L1, C1, O2, H2, L2, C2, O3, H3, L3, C3, O4, H4, L4, C4, O5, H5, L5, C5 FROM raw_trade_data WHERE id = ?";
+    $sql = "SELECT pair_name, signal_generation_ist, O1, H1, L1, C1, O2, H2, L2, C2, O3, H3, L3, C3, O4, H4, L4, C4, O5, H5, L5, C5 FROM raw_trade_data WHERE id = ?";
     $stmt = $conn->prepare($sql);
     $stmt->bind_param("i", $id);
     $stmt->execute();
     
     $row = [];
     $stmt->bind_result(
-        $row['pair_name'], $row['created_at'],
+        $row['pair_name'], $row['signal_generation_ist'],
         $row['O1'], $row['H1'], $row['L1'], $row['C1'],
         $row['O2'], $row['H2'], $row['L2'], $row['C2'],
         $row['O3'], $row['H3'], $row['L3'], $row['C3'],
@@ -326,15 +328,15 @@ function fetchPatternById($id) {
             'l' => (float)$row["L$i"], 'c' => (float)$row["C$i"]
         ];
     }
-    return ['data' => $candles, 'pair' => $row['pair_name'], 'time' => $row['created_at']];
+    return ['data' => $candles, 'pair' => $row['pair_name'], 'time' => $row['signal_generation_ist']];
 }
 
 function drawPatternChart($candles, $pairName, $id, $time, $outputPath, $targetPrice = null) {
     if (!function_exists('imagecreatetruecolor')) return "GD Library Missing.";
 
-    $dt = new DateTime($time, new DateTimeZone('UTC')); 
-    $dt->setTimezone(new DateTimeZone('Asia/Kolkata'));
-    
+    // $time is signal_generation_ist = IST wall-clock time (no UTC -> IST shift any more)
+    $dt = new DateTime($time, new DateTimeZone('Asia/Kolkata'));
+
     $istTime = $dt->format('d-M-Y h:i A'); 
 
     $w = 800; $h = 600; $margin = 60;

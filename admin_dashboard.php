@@ -31,12 +31,26 @@ function generateSessionBanner() {
     $dayOfWeek = $now->format("l");
     $currentDateDisplay = $now->format("d/m/Y");
 
-    $sessions = [
-        "Sydney"   => ["02:30", "11:30"],
-        "Tokyo"    => ["05:30", "14:30"],
-        "London"   => ["12:30", "21:30"],
-        "New York" => ["17:30", "02:30"],
-    ];
+function getSessionIST(string $openUTC, string $closeUTC): array {
+    $ist = new DateTimeZone('Asia/Kolkata');
+    $utc = new DateTimeZone('UTC');
+    $today = (new DateTime('now', $utc))->format('Y-m-d');
+
+    $open  = new DateTime($today . ' ' . $openUTC, $utc);
+    $close = new DateTime($today . ' ' . $closeUTC, $utc);
+
+    $open->setTimezone($ist);
+    $close->setTimezone($ist);
+
+    return [$open->format('H:i'), $close->format('H:i')];
+}
+
+$sessions = [
+    "Sydney"   => getSessionIST('22:00', '07:00'),
+    "Tokyo"    => getSessionIST('00:00', '09:00'),
+    "London"   => getSessionIST('07:00', '16:00'),
+    "New York" => getSessionIST('12:00', '21:00'),
+];
 
     $active = [];
     foreach ($sessions as $name => [$start, $end]) {
@@ -103,6 +117,30 @@ function generateSessionBanner() {
     $html .= '  </div>';
     $html .= '  <div class="session-bar__note">📝 ' . htmlspecialchars($note) . '</div>';
     $html .= '</div>';
+
+// ── DST Status Block ──
+$dstInfo = [
+    "US New York" => "America/New_York",
+    "GB London"   => "Europe/London",
+    "JP Tokyo"    => "Asia/Tokyo",
+    "AU Sydney"   => "Australia/Sydney",
+];
+$html .= '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;padding:10px 25px;">';
+foreach ($dstInfo as $label => $tz) {
+    $tzObj    = new DateTimeZone($tz);
+    $nowInTz  = new DateTime('now', $tzObj);
+    $isDST    = (bool)$nowInTz->format('I'); // 1 = DST active
+    $offset   = $nowInTz->format('P');       // e.g. +05:30
+$dstLabel = $isDST ? '☀️ DST ON' : '⚫ DST OFF';
+    $bgColor  = $isDST ? 'rgba(245,158,11,0.15)' : 'rgba(255,255,255,0.1)';
+    $txtColor = $isDST ? '#fbbf24' : 'rgba(255,255,255,0.7)';
+$html .= "<div style='padding:6px 14px;border-radius:20px;background:{$bgColor};border:1px solid rgba(255,255,255,0.15);font-size:.78rem;font-weight:700;color:{$txtColor};font-family:\"Segoe UI Emoji\",\"Apple Color Emoji\",sans-serif;'>"
+           . "{$label} &nbsp;·&nbsp; {$dstLabel} &nbsp;·&nbsp; UTC{$offset}"
+           . "</div>";
+}
+$html .= '</div>';
+
+return $html;
     return $html;
 }
 
@@ -131,10 +169,12 @@ $utcZone  = new DateTimeZone('UTC');
 $istStart = new DateTime($todayIST . ' 00:00:00', $istZone);
 $istEnd   = clone $istStart;
 $istEnd->modify('+1 day');
-$istStartUTC = $istStart->setTimezone($utcZone)->format('Y-m-d H:i:s');
-$istEndUTC   = $istEnd->setTimezone($utcZone)->format('Y-m-d H:i:s');
+// signal_generation_ist is stored in IST, so the IST day window is used as-is (no UTC conversion).
+// (variable names kept for the queries below; the values are IST now)
+$istStartUTC = $istStart->format('Y-m-d H:i:s');
+$istEndUTC   = $istEnd->format('Y-m-d H:i:s');
 
-$totalAlertsToday = getCount($conn, "SELECT COUNT(*) AS c FROM prediction_trade_data WHERE last_alert_time >= '$istStartUTC' AND last_alert_time < '$istEndUTC'");
+$totalAlertsToday = getCount($conn, "SELECT COUNT(*) AS c FROM prediction_trade_data WHERE signal_generation_ist >= '$istStartUTC' AND signal_generation_ist < '$istEndUTC'");
 
 $winStatsQuery = "SELECT SUM(CASE WHEN trade_result LIKE 'win%' THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN trade_result LIKE 'loss%' THEN 1 ELSE 0 END) AS losses FROM prediction_trade_data";
 $winResult   = $conn->query($winStatsQuery);
@@ -164,7 +204,7 @@ $dbSizeMb  = ($dbSizeRes && $row = $dbSizeRes->fetch_assoc()) ? round($row['mb']
 
 // Recent Trades
 $recentTrades = [];
-$res = $conn->query("SELECT pair, trade_result, last_alert_time FROM prediction_trade_data ORDER BY id DESC LIMIT 5");
+$res = $conn->query("SELECT pair_name AS pair, trade_result, signal_generation_ist FROM prediction_trade_data ORDER BY raw_trade_id DESC LIMIT 5");   // (columns were 'pair'/'id', which don't exist)
 if ($res) while ($r = $res->fetch_assoc()) $recentTrades[] = $r;
 
 // Upcoming News (event_time stored as IST)
@@ -212,8 +252,7 @@ $proxRes = $conn->query("
            l.current_price, l.updated_at
     FROM prediction_trade_data p
     LEFT JOIN live_price_data l ON l.pair_name = p.pair_name
-    WHERE DATE(CONVERT_TZ(p.last_alert_time, @@session.time_zone, '+05:30'))
-          = DATE(CONVERT_TZ(NOW(), @@session.time_zone, '+05:30'))
+    WHERE p.signal_generation_ist >= '$istStartUTC' AND p.signal_generation_ist < '$istEndUTC'
     ORDER BY p.pair_name ASC
 ");
 if ($proxRes) {
@@ -311,7 +350,7 @@ if (!empty($botToken)) {
     $telegramBotStatus = 'No Token';
 }
 
-$lastSentRes = $conn->query("SELECT MAX(last_alert_time) AS last_sent FROM prediction_trade_data WHERE last_alert_time IS NOT NULL");
+$lastSentRes = $conn->query("SELECT MAX(signal_generation_ist) AS last_sent FROM prediction_trade_data WHERE signal_generation_ist IS NOT NULL");
 if ($lastSentRes) {
     $row = $lastSentRes->fetch_assoc();
     if (!empty($row['last_sent'])) {
@@ -322,17 +361,16 @@ if ($lastSentRes) {
 // ── Trades Today vs Historical Daily Average ──
 $tradesToday = getCount($conn, "
     SELECT COUNT(*) AS c FROM prediction_trade_data
-    WHERE last_alert_time >= '$istStartUTC' AND last_alert_time < '$istEndUTC'
+    WHERE signal_generation_ist >= '$istStartUTC' AND signal_generation_ist < '$istEndUTC'
 ");
 
 $historicalAvgRes = $conn->query("
     SELECT ROUND(AVG(daily_count), 1) AS avg_daily
     FROM (
-        SELECT DATE(CONVERT_TZ(last_alert_time, '+00:00', '+05:30')) AS trade_date,
+        SELECT DATE(signal_generation_ist) AS trade_date,
                COUNT(*) AS daily_count
         FROM prediction_trade_data
-        WHERE last_alert_time IS NOT NULL
-          AND DATE(CONVERT_TZ(last_alert_time, '+00:00', '+05:30')) < CURDATE()
+        WHERE signal_generation_ist < '$istStartUTC'
         GROUP BY trade_date
     ) daily_counts
 ");
@@ -798,7 +836,7 @@ $conn->close();
           <li class="feed-item">
             <div>
               <div class="feed-title"><?= htmlspecialchars($trade['pair']) ?></div>
-              <div class="feed-meta"><?= date('M d, H:i', strtotime($trade['last_alert_time'])) ?></div>
+              <div class="feed-meta"><?= date('M d, H:i', strtotime($trade['signal_generation_ist'])) ?></div>
             </div>
             <span class="badge <?= $bClass ?>"><?= $text ?></span>
           </li>

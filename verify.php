@@ -238,12 +238,11 @@ if ($isWeb) {
 }
 
 // FETCH TRADES
-$query = "SELECT p.raw_trade_id, p.pair_name, p.price_target, p.trade_direction, p.last_alert_time, p.trade_result, 
-                 UNIX_TIMESTAMP(r.created_at) AS trigger_unixtime
-          FROM prediction_trade_data p 
-          INNER JOIN raw_trade_data r ON p.raw_trade_id = r.id
-          WHERE p.last_alert_time >= '{$startUTC->format('Y-m-d H:i:s')}' 
-          AND p.last_alert_time <= '{$endUTC->format('Y-m-d H:i:s')}'";
+// signal_generation_ist is stored in IST -> filter with the IST day range (no UTC conversion, no raw_trade_data join)
+$query = "SELECT p.raw_trade_id, p.pair_name, p.price_target, p.trade_direction, p.signal_generation_ist, p.trade_result
+          FROM prediction_trade_data p
+          WHERE p.signal_generation_ist >= '{$startDT_IST->format('Y-m-d H:i:s')}'
+          AND p.signal_generation_ist <= '{$endDT_IST->format('Y-m-d H:i:s')}'";
 
 // If Cron, only check pending. (You might want this active for web too if you only want to process pending ones)
 if (!$isWeb) $query .= " AND p.trade_result = 'pending'";
@@ -253,7 +252,7 @@ if ($result) {
     $countProcessed = 0;
     while ($trade = $result->fetch_assoc()) {
         $pair = $trade['pair_name'];
-        $csvFilePath = getCsvPath($pair, $trade['last_alert_time']);
+        $csvFilePath = getCsvPath($pair, $trade['signal_generation_ist']);
         
         if (!file_exists($csvFilePath)) {
             if ($isWeb) echo "<span style='color:red;'>ID {$trade['raw_trade_id']} ({$pair}): Missing CSV file at {$csvFilePath}</span><br>";
@@ -266,11 +265,12 @@ if ($result) {
             continue;
         }
         
-        $dtUTC = new DateTime($trade['last_alert_time'], $utcTimezone);
-        $triggerTimestamp = isset($trade['trigger_unixtime']) ? (int)$trade['trigger_unixtime'] : $dtUTC->getTimestamp();
-        
+        // signal_generation_ist is an IST wall-clock value -> exact Unix epoch of the alert candle
+        $dtIST = new DateTime($trade['signal_generation_ist'], $istTimezone);
+        $triggerTimestamp = $dtIST->getTimestamp();
+
         // Calculate the exact 21:30 IST session end time for the specific day this trade occurred
-        $tradeDateIST = (new DateTime("@" . $triggerTimestamp))->setTimezone($istTimezone)->format('Y-m-d');
+        $tradeDateIST = $dtIST->format('Y-m-d');
         $sessionEndIST = new DateTime("{$tradeDateIST} 21:30:00", $istTimezone);
         $sessionEndUTC = clone $sessionEndIST;
         $sessionEndUTC->setTimezone($utcTimezone);
@@ -278,7 +278,11 @@ if ($result) {
         $eval = evaluatePatternTrade($candles, $trade['trade_direction'], (float)$trade['price_target'], $triggerTimestamp, $sessionEndUTC->getTimestamp());
         
         if ($eval['result'] !== 'pending') {
-            $conn->query("UPDATE prediction_trade_data SET trade_result = '{$eval['result']}', updated_at = NOW() WHERE raw_trade_id = " . (int)$trade['raw_trade_id']);
+            // signal_evaluation = IST time the result was decided (not the time this script runs)
+            $evalIST = isset($eval['time'])
+                ? (new DateTime('@' . (int)$eval['time']))->setTimezone($istTimezone)->format('Y-m-d H:i:s')
+                : $sessionEndIST->format('Y-m-d H:i:s');
+            $conn->query("UPDATE prediction_trade_data SET trade_result = '{$eval['result']}', signal_evaluation = '{$evalIST}' WHERE raw_trade_id = " . (int)$trade['raw_trade_id']);
             if ($isWeb) echo "<span style='color:green;'>ID {$trade['raw_trade_id']} ({$tradeDateIST} - {$pair}): Updated to " . strtoupper($eval['result']) . " | {$eval['reason']}</span><br>";
         } else {
             if ($isWeb) echo "<span style='color:gray;'>ID {$trade['raw_trade_id']} ({$tradeDateIST} - {$pair}): Still PENDING | {$eval['reason']}</span><br>";

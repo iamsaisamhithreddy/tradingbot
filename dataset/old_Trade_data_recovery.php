@@ -172,11 +172,10 @@ foreach ($forexPairs as $pair) {
             ];
         }
 
-        $candleUtc = clone $candle['dt'];
-        $candleUtc->setTimezone(new DateTimeZone('UTC'));
-        $createdAt = $candleUtc->format('Y-m-d H:i:s');
+        // raw_trade_data.signal_generation_ist is IST (CSV Unix time already converted to IST in $candle['dt'])
+        $createdAt = $candle['dt']->format('Y-m-d H:i:s');
 
-        $chk = $conn->prepare("SELECT id FROM raw_trade_data WHERE pair_name = ? AND created_at = ? LIMIT 1");
+        $chk = $conn->prepare("SELECT id FROM raw_trade_data WHERE pair_name = ? AND signal_generation_ist = ? LIMIT 1");
         if (!$chk) {
             echo "  ❌ DB prepare failed: " . $conn->error . "\n";
             continue;
@@ -194,7 +193,7 @@ foreach ($forexPairs as $pair) {
             $chk->close();
 
             $sqlRaw = "INSERT INTO raw_trade_data
-                (pair_name,O1,H1,L1,C1,O2,H2,L2,C2,O3,H3,L3,C3,O4,H4,L4,C4,O5,H5,L5,C5,created_at)
+                (pair_name,O1,H1,L1,C1,O2,H2,L2,C2,O3,H3,L3,C3,O4,H4,L4,C4,O5,H5,L5,C5,signal_generation_ist)
                 VALUES (?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?,?,?,?, ?)";
 
             $stmt = $conn->prepare($sqlRaw);
@@ -229,15 +228,14 @@ foreach ($forexPairs as $pair) {
         $lastAlertTimeIst = $candle['dt']->format('Y-m-d H:i:s');
 
         $sqlPred = "INSERT INTO prediction_trade_data
-            (raw_trade_id,pair_name,price_target,trade_direction,sent_status,trade_result,last_alert_time,updated_at)
-            VALUES (?, ?, ?, ?, 1, 'pending', ?, NOW())
+            (raw_trade_id,pair_name,price_target,trade_direction,sent_status,trade_result,signal_generation_ist,signal_evaluation)
+            VALUES (?, ?, ?, ?, 1, 'pending', ?, ?)
             ON DUPLICATE KEY UPDATE
                 price_target=VALUES(price_target),
                 trade_direction=VALUES(trade_direction),
                 sent_status=1,
                 trade_result=IF(trade_result IN ('recovered','pending'),'pending',trade_result),
-                last_alert_time=VALUES(last_alert_time),
-                updated_at=NOW()";
+                signal_generation_ist=VALUES(signal_generation_ist)";
 
         $stmt2 = $conn->prepare($sqlPred);
         if (!$stmt2) {
@@ -245,7 +243,8 @@ foreach ($forexPairs as $pair) {
             continue;
         }
 
-        $stmt2->bind_param('isdss', $rawId, $pair, $priceTarget, $direction, $lastAlertTimeIst);
+        // signal_evaluation starts as the alert time (IST) until the evaluator decides the result; never NOW()
+        $stmt2->bind_param('isdsss', $rawId, $pair, $priceTarget, $direction, $lastAlertTimeIst, $lastAlertTimeIst);
 
         if (!$stmt2->execute()) {
             echo "  ❌ prediction INSERT FAILED: {$stmt2->error}\n";

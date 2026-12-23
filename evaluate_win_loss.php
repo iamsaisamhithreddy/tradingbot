@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS trade_outcome_details (
   raw_trade_id INT(11) NOT NULL,
   pair_name VARCHAR(20) DEFAULT NULL,
   trade_result VARCHAR(20) DEFAULT NULL,
-  win_loss_time DATETIME DEFAULT NULL,
+  win_type VARCHAR(10) DEFAULT NULL,
+  signal_evaluation DATETIME DEFAULT NULL,
   win_loss_price DECIMAL(10,5) DEFAULT NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (raw_trade_id)
@@ -264,12 +265,12 @@ if ($isTriggered) {
     // ==========================================
     // 6. EVALUATION AND DATABASE UPDATE LOOP
     // ==========================================
-    $query = "SELECT p.raw_trade_id, p.pair_name, p.price_target, p.trade_direction, p.last_alert_time, p.trade_result,
-                     UNIX_TIMESTAMP(r.created_at) AS trigger_unixtime
+    // signal_generation_ist is stored in IST, so the IST date range applies to it directly
+    // (no raw_trade_data join / UNIX_TIMESTAMP needed: the epoch is derived below from the IST value).
+    $query = "SELECT p.raw_trade_id, p.pair_name, p.price_target, p.trade_direction, p.signal_generation_ist, p.trade_result
               FROM prediction_trade_data p
-              INNER JOIN raw_trade_data r ON p.raw_trade_id = r.id
-              WHERE p.last_alert_time >= '{$startDateStr} 00:00:00'
-              AND p.last_alert_time <= '{$endDateStr} 23:59:59'
+              WHERE p.signal_generation_ist >= '{$startDateStr} 00:00:00'
+              AND p.signal_generation_ist <= '{$endDateStr} 23:59:59'
               ORDER BY p.raw_trade_id DESC LIMIT " . (int)$batchLimit;
 
     $result = $conn->query($query);
@@ -277,12 +278,22 @@ if ($isTriggered) {
     if ($result) {
         $totalQueried = $result->num_rows;
 
-        $saveStmt = $conn->prepare("
-            INSERT INTO trade_outcome_details (raw_trade_id, pair_name, trade_result, win_loss_time, win_loss_price)
+        // win_type ('Direct' / 'MTG1' / NULL) is stored when the column exists (see upgrade_v2/add_win_type_column.sql)
+        $hasWinType = ($wt = $conn->query("SHOW COLUMNS FROM trade_outcome_details LIKE 'win_type'")) && $wt->num_rows > 0;
+        $saveStmt = $conn->prepare($hasWinType ? "
+            INSERT INTO trade_outcome_details (raw_trade_id, pair_name, trade_result, signal_evaluation, win_loss_price, win_type)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                trade_result    = VALUES(trade_result),
+                signal_evaluation   = VALUES(signal_evaluation),
+                win_loss_price  = VALUES(win_loss_price),
+                win_type        = VALUES(win_type)
+        " : "
+            INSERT INTO trade_outcome_details (raw_trade_id, pair_name, trade_result, signal_evaluation, win_loss_price)
             VALUES (?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
                 trade_result    = VALUES(trade_result),
-                win_loss_time   = VALUES(win_loss_time),
+                signal_evaluation   = VALUES(signal_evaluation),
                 win_loss_price  = VALUES(win_loss_price)
         ");
 
@@ -290,11 +301,12 @@ if ($isTriggered) {
             $pair       = $trade['pair_name'];
 
             // ── NEW: get pair folder instead of a single file path ──
-            $pairFolder = getPairFolder($pair, $trade['last_alert_time']);
+            $pairFolder = getPairFolder($pair, $trade['signal_generation_ist']);
 
-            $dtUTC            = new DateTime($trade['last_alert_time'], $utcTimezone);
-            $triggerTimestamp = isset($trade['trigger_unixtime']) ? (int)$trade['trigger_unixtime'] : $dtUTC->getTimestamp();
-            $tradeDateIST     = (new DateTime("@" . $triggerTimestamp))->setTimezone($istTimezone)->format('Y-m-d');
+            // signal_generation_ist is an IST wall-clock value -> exact Unix epoch of the alert candle
+            $dtIST            = new DateTime($trade['signal_generation_ist'], $istTimezone);
+            $triggerTimestamp = $dtIST->getTimestamp();
+            $tradeDateIST     = $dtIST->format('Y-m-d');
 
             // Resolve either:
             // /public_html/dataset/.../FX_PAIR.csv
@@ -353,12 +365,25 @@ if ($isTriggered) {
                 $winLossPrice   = (float)$eval['price'];
             }
 
-            $saveStmt->bind_param("isssd",
-                $trade['raw_trade_id'], $pair, $resType, $winLossTimeIST, $winLossPrice
-            );
+            $winType = ($resType === 'win') ? ((stripos((string)($eval['reason'] ?? ''), 'MTG1') !== false) ? 'MTG1' : 'Direct') : null;
+            if ($hasWinType) {
+                $saveStmt->bind_param("isssds",
+                    $trade['raw_trade_id'], $pair, $resType, $winLossTimeIST, $winLossPrice, $winType
+                );
+            } else {
+                $saveStmt->bind_param("isssd",
+                    $trade['raw_trade_id'], $pair, $resType, $winLossTimeIST, $winLossPrice
+                );
+            }
             $saveStmt->execute();
 
-            $conn->query("UPDATE prediction_trade_data SET trade_result = '{$resType}', updated_at = NOW() WHERE raw_trade_id = " . (int)$trade['raw_trade_id']);
+            // signal_evaluation = IST time the result was decided (resolving candle; for setup_not_formed the
+            // invalidating candle if known, else the session end) — NOT the time this script happens to run.
+            $evalIST = $winLossTimeIST
+                ?? (isset($eval['time'])
+                    ? (new DateTime('@' . (int)$eval['time']))->setTimezone($istTimezone)->format('Y-m-d H:i:s')
+                    : $sessionEndIST->format('Y-m-d H:i:s'));
+            $conn->query("UPDATE prediction_trade_data SET trade_result = '{$resType}', signal_evaluation = '{$evalIST}' WHERE raw_trade_id = " . (int)$trade['raw_trade_id']);
 
             $countInserted++;
 
@@ -371,18 +396,18 @@ if ($isTriggered) {
                 'price'           => $winLossPrice !== null ? number_format($winLossPrice, 5) : 'N/A',
                 'direction'       => $trade['trade_direction'],
                 'price_target'    => $trade['price_target'],
-                'last_alert_time' => $trade['last_alert_time']
+                'signal_generation_ist' => $trade['signal_generation_ist']
             ];
             unset($candles);
         }
         $saveStmt->close();
     }
 } else {
-    $query = "SELECT p.raw_trade_id, p.pair_name, p.price_target, p.trade_direction, p.last_alert_time, o.trade_result, o.win_loss_time, o.win_loss_price
+    $query = "SELECT p.raw_trade_id, p.pair_name, p.price_target, p.trade_direction, p.signal_generation_ist, o.trade_result, o.signal_evaluation, o.win_loss_price
               FROM prediction_trade_data p
               LEFT JOIN trade_outcome_details o ON p.raw_trade_id = o.raw_trade_id
-              WHERE p.last_alert_time >= '{$startDateStr} 00:00:00'
-                AND p.last_alert_time <= '{$endDateStr} 23:59:59'
+              WHERE p.signal_generation_ist >= '{$startDateStr} 00:00:00'
+                AND p.signal_generation_ist <= '{$endDateStr} 23:59:59'
               ORDER BY p.raw_trade_id DESC LIMIT " . (int)$batchLimit;
 
     $result = $conn->query($query);
@@ -394,11 +419,11 @@ if ($isTriggered) {
                 'pair'            => $trade['pair_name'],
                 'status'          => $trade['trade_result'] ?? 'pending',
                 'details'         => $trade['trade_result'] ? 'Loaded from DB' : 'Pending evaluation',
-                'time'            => $trade['win_loss_time'] ? $trade['win_loss_time'] : 'N/A',
+                'time'            => $trade['signal_evaluation'] ? $trade['signal_evaluation'] : 'N/A',
                 'price'           => $trade['win_loss_price'] !== null ? number_format($trade['win_loss_price'], 5) : 'N/A',
                 'direction'       => $trade['trade_direction'],
                 'price_target'    => $trade['price_target'],
-                'last_alert_time' => $trade['last_alert_time']
+                'signal_generation_ist' => $trade['signal_generation_ist']
             ];
         }
     }
